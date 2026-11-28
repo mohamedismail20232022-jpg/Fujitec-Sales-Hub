@@ -2655,7 +2655,7 @@ html[dir="rtl"][data-ui="2"] a.chip[data-ui2k]{direction:ltr;unicode-bidi:isolat
   }
 
   function notify(evt) {
-    for (const k in _idIdx) delete _idIdx[k];
+    if (!(evt && evt.type === 'mutation' && evt.action === 'update')) for (const k in _idIdx) delete _idIdx[k];
     _listeners.forEach(function (fn) {
       try { fn(evt); } catch (e) { console.error(e); }
     });
@@ -2715,6 +2715,22 @@ html[dir="rtl"][data-ui="2"] a.chip[data-ui2k]{direction:ltr;unicode-bidi:isolat
         writeNow();
       }
       return _state;
+    },
+    bulkInsert: function (col, recs, meta) {
+      if (!this.state[col]) throw new Error('Unknown collection: ' + col);
+      const arr = this.state[col];
+      for (let i = 0; i < recs.length; i++) arr.push(recs[i]);
+      if (meta && meta.audit) pushAudit(meta.action || 'bulk.insert', col, meta.batchId || 'bulk', { count: recs.length, note: meta.note });
+      if (!(meta && meta.silent)) { scheduleSave(); notify({ type: 'mutation', col: col, action: 'bulk' }); }
+      return recs.length;
+    },
+    bulkRemove: function (col, pred, meta) {
+      const arr = this.state[col]; if (!arr) throw new Error('Unknown collection: ' + col);
+      const keep = arr.filter(function (r) { return !pred(r); }), n = arr.length - keep.length;
+      this.state[col] = keep;
+      if (meta && meta.audit) pushAudit('bulk.remove', col, 'bulk', { count: n });
+      scheduleSave(); notify({ type: 'mutation', col: col, action: 'bulk' });
+      return n;
     },
     hasPending: function () { return !!_savePending; },
     flush: function () {
@@ -2800,6 +2816,7 @@ html[dir="rtl"][data-ui="2"] a.chip[data-ui2k]{direction:ltr;unicode-bidi:isolat
       const before = clone(targetList[idx]);
       const next = Object.assign({}, before, clone(patch), { updatedAt: new Date().toISOString() });
       targetList[idx] = next;
+      if (_idIdx[col]) _idIdx[col].map.set(id, next);
       const after = clone(next);
       if (!isMemPerf) {
         if (!(meta && meta.skipAudit)) {
@@ -3186,24 +3203,45 @@ html[dir="rtl"][data-ui="2"] a.chip[data-ui2k]{direction:ltr;unicode-bidi:isolat
     return copy;
   }
 
+  /* FXE: indexed search blob cache + Intl.Collator sort (was JSON.stringify per row + localeCompare) */
+  const _fxBlob = new WeakMap();
+  const _fxColl = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  const _fxFold = function (t) { return t.toLowerCase().replace(/[\u064B-\u065F\u0640]/g, '').replace(/[\u0622\u0623\u0625]/g, '\u0627').replace(/\u0649/g, '\u064A').replace(/\u0629/g, '\u0647'); };
+  function _fxBlobOf(r) {
+    const c = _fxBlob.get(r);
+    if (c && c.u === r.updatedAt) return c.b;
+    const b = _fxFold(JSON.stringify(r));
+    _fxBlob.set(r, { u: r.updatedAt, b: b });
+    return b;
+  }
   function applyListQuery(rows, opts) {
     const o = opts || {};
     let out = rows;
     if (o.q) {
-      const q = String(o.q).toLowerCase().trim();
-      out = out.filter(function (r) {
-        return JSON.stringify(r).toLowerCase().indexOf(q) !== -1;
-      });
+      const terms = _fxFold(String(o.q).trim()).split(/\s+/).filter(Boolean);
+      if (terms.length) {
+        out = out.filter(function (r) {
+          const b = _fxBlobOf(r);
+          for (let t = 0; t < terms.length; t++) if (b.indexOf(terms[t]) === -1) return false;
+          return true;
+        });
+      }
     }
     if (o.filters) {
-      Object.keys(o.filters).forEach(function (k) {
+      const fk = Object.keys(o.filters).filter(function (k) {
         const v = o.filters[k];
-        if (v == null || v === '' || v === 'all') return;
-        out = out.filter(function (r) {
-          if (typeof v === 'function') return v(r);
-          return String(r[k]) === String(v);
-        });
+        return !(v == null || v === '' || v === 'all');
       });
+      if (fk.length) {
+        out = out.filter(function (r) {
+          for (let i = 0; i < fk.length; i++) {
+            const v = o.filters[fk[i]];
+            if (typeof v === 'function') { if (!v(r)) return false; }
+            else if (String(r[fk[i]]) !== String(v)) return false;
+          }
+          return true;
+        });
+      }
     }
     if (o.sort && o.sort.key) {
       const k = o.sort.key;
@@ -3215,7 +3253,7 @@ html[dir="rtl"][data-ui="2"] a.chip[data-ui2k]{direction:ltr;unicode-bidi:isolat
         if (av == null) return 1;
         if (bv == null) return -1;
         if (typeof av === 'number' && typeof bv === 'number') return (av - bv) * dir;
-        return String(av).localeCompare(String(bv)) * dir;
+        return _fxColl.compare(String(av), String(bv)) * dir;
       });
     }
     const total = out.length;
@@ -3236,7 +3274,8 @@ html[dir="rtl"][data-ui="2"] a.chip[data-ui2k]{direction:ltr;unicode-bidi:isolat
     list: async function (entity, opts) {
       await delay();
       maybeFail();
-      const raw = FH.store.all(entity, opts).filter(function (r) {
+      const raw0 = FH.store.all(entity, opts);
+      const raw = FH.store.getSettings().accessModel !== 'territory' ? raw0 : raw0.filter(function (r) {
         return canSeeRecord(entity, r);
       });
       const res = applyListQuery(raw, opts);
@@ -29924,6 +29963,689 @@ html[data-theme="hc"][data-ui] *{-webkit-backdrop-filter:none!important;backdrop
 </style>
 <script id="fx-glass-js">(function(){var t,h=document.documentElement;addEventListener('hashchange',function(){clearTimeout(t);h.classList.remove('gl-nav');void h.offsetWidth;h.classList.add('gl-nav');t=setTimeout(function(){h.classList.remove('gl-nav')},800)})})();
 </script>
+<style id="fxe-css">
+/* FXE panels */
+details.fxe{margin:var(--s-6,24px) 0;padding:0;overflow:hidden}
+details.fxe>summary{cursor:pointer;display:flex;gap:var(--s-3,12px);align-items:baseline;flex-wrap:wrap;padding:var(--s-4,16px) var(--s-5,20px);font-weight:700;list-style:none;border-inline-start:4px solid var(--accent)}
+details.fxe>summary::-webkit-details-marker{display:none}
+details.fxe>summary::before{content:"▸";color:var(--accent);transition:transform .15s}
+details.fxe[open]>summary::before{transform:rotate(90deg)}
+details.fxe>summary small{color:var(--muted);font-weight:400}
+.fxe-body{padding:var(--s-4,16px) var(--s-5,20px) var(--s-5,20px);border-block-start:1px solid var(--border)}
+.fxe-kp{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:var(--s-3,12px);margin-block-end:var(--s-4,16px)}
+.fxe-k{background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:var(--s-3,12px);display:flex;flex-direction:column;gap:2px;border-inline-start:3px solid var(--steel-border)}
+.fxe-k b{font:700 1.4rem/1.1 'IBM Plex Mono',monospace;color:var(--text)}
+.fxe-k span{color:var(--text-2);font-size:.8rem}.fxe-k small{color:var(--muted);font-size:.72rem}
+.fxe-k.ok{border-inline-start-color:var(--ok-border)}.fxe-k.warn{border-inline-start-color:var(--warn-border)}.fxe-k.danger{border-inline-start-color:var(--danger-border)}
+.fxe-ins{background:var(--accent-soft);border:1px solid var(--border);border-radius:8px;padding:var(--s-3,12px) var(--s-4,16px);margin-block-end:var(--s-4,16px)}
+.fxe-ins h4,.fxe-b h4{margin:0 0 var(--s-2,8px);font-size:.9rem;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.fxe-ins ul{margin:0;padding:0;list-style:none;display:grid;gap:6px}
+.fxe-ins li{display:flex;gap:8px;align-items:flex-start;font-size:.88rem}
+.fxe-ins li i{flex:none;width:9px;height:9px;border-radius:50%;margin-block-start:.4em;background:var(--info-border)}
+.fxe-ins li.danger i{background:var(--danger-border)}.fxe-ins li.warn i{background:var(--warn-border)}.fxe-ins li.ok i{background:var(--ok-border)}
+.fxe-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:var(--s-4,16px)}
+.fxe-b{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:var(--s-3,12px) var(--s-4,16px);min-width:0}
+.fxe-w{grid-column:1/-1}
+.fxe-b h4 small,.fxe-more,.fxe-foot{color:var(--muted);font-weight:400;font-size:.75rem}
+.fxe-foot{display:block;margin-block-start:var(--s-3,12px)}
+.fxe-r{display:grid;grid-template-columns:minmax(80px,32%) 1fr auto;gap:8px;align-items:center;padding:3px 0;font-size:.82rem}
+.fxe-l{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fxe-bar{background:var(--surface-3);height:10px;border-radius:5px;overflow:hidden}
+.fxe-bar i{display:block;height:100%;background:var(--steel);border-radius:5px}
+.fxe-bar i.ok{background:var(--ok-border)}.fxe-bar i.warn{background:var(--warn-border)}.fxe-bar i.danger{background:var(--danger-border)}
+.fxe-v{font:600 .78rem 'IBM Plex Mono',monospace;color:var(--text-2);white-space:nowrap}
+.fxe-tw{overflow:auto;max-height:340px;border:1px solid var(--border);border-radius:6px}
+.fxe-t{width:100%;border-collapse:collapse;font-size:.8rem}
+.fxe-t th{position:sticky;top:0;background:var(--surface-2);text-align:start;padding:6px 10px;border-block-end:1px solid var(--border);white-space:nowrap}
+.fxe-t td{padding:5px 10px;border-block-end:1px solid var(--border);max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fxe-empty{color:var(--muted);font-size:.85rem;margin:6px 0}
+.fxe-mini{padding:1px 8px;font-size:.7rem;min-height:0}
+.fxe-svg{width:100%;height:140px;display:block}
+.fxe-line{fill:none;stroke:var(--steel);stroke-width:2;vector-effect:non-scaling-stroke}
+.fxe-fc{fill:none;stroke:var(--accent);stroke-width:2;stroke-dasharray:5 4;vector-effect:non-scaling-stroke}
+.fxe-band{fill:var(--accent);opacity:.14;stroke:none}
+.fxe-an{fill:var(--danger-border);stroke:var(--surface);stroke-width:1.5}
+.fxe-form{display:flex;flex-wrap:wrap;gap:var(--s-3,12px);align-items:flex-end;margin-block-end:var(--s-3,12px)}
+.fxe-form label{display:flex;flex-direction:column;gap:3px;font-size:.78rem;color:var(--text-2)}
+.fxe-form select,.fxe-form input{min-height:34px;border:1px solid var(--border-strong);border-radius:6px;background:var(--surface);color:var(--text);padding:4px 8px;max-width:220px}
+.fxe-chk{display:block;margin:10px 0;font-size:.82rem}.fxe-act{display:flex;gap:8px;margin:8px 0}
+.fxe-prog{height:10px;background:var(--surface-3);border-radius:5px;overflow:hidden;margin:8px 0}
+.fxe-prog i{display:block;height:100%;background:var(--accent);transition:width .15s}
+@media print{details.fxe{display:none}}
+</style>
+<script id="fxe-engine">
+/* FXE — Fujitec Sales Hub Enterprise Engine: worker analytics, deep-analysis panels, bulk import */
+(function () {
+'use strict';
+if (window.FXE) return;
+var FXE = window.FXE = { v: 1 }, DAY = 864e5;
+
+/* ================= CORE (runs inline AND inside a Web Worker) ================= */
+function CORE() {
+  var C = {};
+  function med(a) { if (!a.length) return 0; var s = a.slice().sort(function (x, y) { return x - y; }), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; }
+  function q(s, p) { if (!s.length) return 0; var i = (s.length - 1) * p, lo = Math.floor(i), hi = Math.ceil(i); return s[lo] + (s[hi] - s[lo]) * (i - lo); }
+  function bs(t, b) { var d = new Date(t), y = d.getUTCFullYear(), m = d.getUTCMonth(), dd = d.getUTCDate(); if (b === 'year') return Date.UTC(y, 0, 1); if (b === 'month') return Date.UTC(y, m, 1); if (b === 'week') return Date.UTC(y, m, dd - (d.getUTCDay() + 6) % 7); return Date.UTC(y, m, dd); }
+  function nb(t, b) { var d = new Date(t); return b === 'year' ? Date.UTC(d.getUTCFullYear() + 1, 0, 1) : b === 'month' ? Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1) : t + (b === 'week' ? 7 : 1) * 864e5; }
+  function lab(t, b) { var s = new Date(t).toISOString(); return b === 'year' ? s.slice(0, 4) : b === 'month' ? s.slice(0, 7) : s.slice(0, 10); }
+  C.norm = function (s) { return String(s == null ? '' : s).toLowerCase().normalize('NFKD').replace(/[̀-ًͯ-ٟـ]/g, '').replace(/[آأإ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').replace(/[^\p{L}\p{N}]+/gu, ' ').trim(); };
+  /* group-by with measures: p = {rows, by, bucket?, measures:[{f,a}], top?} */
+  C.group = function (p) {
+    var map = new Map(), ms = p.measures || [], by = p.by, b = p.bucket;
+    for (var i = 0; i < p.rows.length; i++) {
+      var r = p.rows[i], k = r[by];
+      if (b) { var t = Date.parse(k); k = isNaN(t) ? '∅' : lab(bs(t, b), b); }
+      else if (k == null || k === '') k = '∅';
+      var g = map.get(k); if (!g) { g = { k: k, n: 0, a: {} }; map.set(k, g); }
+      g.n++;
+      for (var j = 0; j < ms.length; j++) {
+        var m = ms[j], key = m.f + '.' + m.a, v = +r[m.f];
+        if (!isFinite(v)) continue;
+        var a = g.a[key] || (g.a[key] = { s: 0, c: 0, mn: Infinity, mx: -Infinity, v: (m.a[0] === 'p') ? [] : null });
+        a.s += v; a.c++; if (v < a.mn) a.mn = v; if (v > a.mx) a.mx = v; if (a.v) a.v.push(v);
+      }
+    }
+    var out = [];
+    map.forEach(function (g) {
+      var o = { k: g.k, n: g.n, m: {} };
+      for (var key in g.a) {
+        var a = g.a[key], ag = key.split('.').pop();
+        o.m[key] = ag === 'sum' ? a.s : ag === 'avg' ? a.s / a.c : ag === 'min' ? a.mn : ag === 'max' ? a.mx : ag === 'p50' ? q(a.v.sort(function (x, y) { return x - y; }), .5) : ag === 'p90' ? q(a.v.sort(function (x, y) { return x - y; }), .9) : a.c;
+      }
+      out.push(o);
+    });
+    var sk = p.sort || 'n'; out.sort(function (x, y) { return p.bucket ? (x.k < y.k ? -1 : 1) : ((sk === 'n' ? y.n - x.n : (y.m[sk] || 0) - (x.m[sk] || 0))); });
+    return { total: out.length, groups: p.top ? out.slice(0, p.top) : out };
+  };
+  /* time series with gap filling: p = {rows, date, f?, bucket} */
+  C.series = function (p) {
+    var b = p.bucket || 'month', m = new Map(), lo = Infinity, hi = -Infinity;
+    for (var i = 0; i < p.rows.length; i++) {
+      var r = p.rows[i], t = Date.parse(r[p.date]); if (isNaN(t)) continue;
+      var k = bs(t, b), v = p.f ? +r[p.f] : 1; if (!isFinite(v)) continue;
+      var c = m.get(k) || { s: 0, c: 0 }; c.s += v; c.c++; m.set(k, c);
+      if (k < lo) lo = k; if (k > hi) hi = k;
+    }
+    var out = [], g = 0;
+    for (var t2 = lo; t2 <= hi && g < 1500; t2 = nb(t2, b), g++) { var c2 = m.get(t2); out.push({ t: t2, k: lab(t2, b), v: c2 ? (p.a === 'avg' ? c2.s / c2.c : c2.s) : 0 }); }
+    return out;
+  };
+  /* Holt linear smoothing with grid search + band: p = {v:[], h} */
+  C.forecast = function (p) {
+    var v = p.v, n = v.length, h = p.h || 3;
+    if (n < 4) { var mu = v.reduce(function (a, b) { return a + b; }, 0) / (n || 1); return { f: Array(h).fill(mu), sd: 0, fit: v.slice(), a: 0, b: 0 }; }
+    var best = null, A = [.1, .3, .5, .7, .9], B = [.02, .1, .2, .4];
+    A.forEach(function (al) { B.forEach(function (be) {
+      var L = v[0], T = (v[n - 1] - v[0]) / (n - 1), sse = 0, fit = [v[0]];
+      for (var i = 1; i < n; i++) { var pr = L + T; fit.push(pr); var e = v[i] - pr; sse += e * e; var L2 = al * v[i] + (1 - al) * pr; T = be * (L2 - L) + (1 - be) * T; L = L2; }
+      if (!best || sse < best.sse) best = { sse: sse, a: al, b: be, L: L, T: T, fit: fit };
+    }); });
+    var f = [], pos = v.every(function (x) { return x >= 0; });
+    for (var k = 1; k <= h; k++) { var x = best.L + best.T * k; f.push(pos ? Math.max(0, x) : x); }
+    return { f: f, sd: Math.sqrt(best.sse / Math.max(1, n - 1)), fit: best.fit, a: best.a, b: best.b, trend: best.T };
+  };
+  /* anomalies vs rolling median/MAD: p = {v:[], w?} */
+  C.anomalies = function (p) {
+    var v = p.v, w = p.w || 6, out = [];
+    for (var i = 3; i < v.length; i++) {
+      var ref = v.slice(Math.max(0, i - w), i), m = med(ref), mad = med(ref.map(function (x) { return Math.abs(x - m); })) * 1.4826;
+      var sd = mad || Math.sqrt(ref.reduce(function (a, x) { return a + (x - m) * (x - m); }, 0) / ref.length) || 1;
+      var z = (v[i] - m) / sd; if (Math.abs(z) > 3.5 && Math.abs(v[i] - m) >= 2) out.push({ i: i, z: Math.round(z * 10) / 10, v: v[i], ref: m });
+    }
+    return out;
+  };
+  C.hist = function (p) {
+    var v = p.v, bins = p.bins || 10; if (!v.length) return { edges: [], c: [] };
+    var lo = Infinity, hi = -Infinity; for (var i = 0; i < v.length; i++) { if (v[i] < lo) lo = v[i]; if (v[i] > hi) hi = v[i]; }
+    var st = (hi - lo) / bins || 1, c = Array(bins).fill(0); for (i = 0; i < v.length; i++) c[Math.min(bins - 1, Math.floor((v[i] - lo) / st))]++;
+    return { lo: lo, hi: hi, st: st, c: c };
+  };
+  C.quant = function (p) { var s = p.v.slice().sort(function (a, b) { return a - b; }); var o = {}; (p.ps || [.5, .9, .99]).forEach(function (x) { o[x] = q(s, x); }); o.n = s.length; o.mean = s.length ? s.reduce(function (a, b) { return a + b; }, 0) / s.length : 0; return o; };
+  /* duplicates by normalised key(s): p = {rows, keys, max?} */
+  C.dupes = function (p) {
+    var m = new Map();
+    for (var i = 0; i < p.rows.length; i++) {
+      var r = p.rows[i], k = p.keys.map(function (f) { return C.norm(r[f]); }).join('|'); if (!k.replace(/\|/g, '')) continue;
+      var a = m.get(k); if (!a) m.set(k, a = []); a.push(r.id != null ? r.id : i);
+    }
+    var out = []; m.forEach(function (a, k) { if (a.length > 1) out.push({ k: k, ids: a.slice(0, 20), n: a.length }); });
+    out.sort(function (x, y) { return y.n - x.n; }); return { groups: out.slice(0, p.max || 200), total: out.length, rowsInGroups: out.reduce(function (s, g) { return s + g.n; }, 0) };
+  };
+  return C;
+}
+
+/* ================= worker plumbing ================= */
+var inline = CORE(), worker = null, seq = 0, pend = {};
+function mkWorker() {
+  if (worker || !window.Worker || !window.Blob) return worker;
+  try {
+    var src = 'var CORE=' + CORE.toString() + ';var C=CORE();' + CSVW.toString().replace(/^function CSVW\(\)\s*\{/, '').replace(/\}\s*$/, '') +
+      ';onmessage=function(e){var d=e.data;if(d.op==="csv"||d.op==="csvhead"){csv(d);return}try{postMessage({id:d.id,r:C[d.op](d.p)})}catch(x){postMessage({id:d.id,e:String(x&&x.message||x)})}}';
+    worker = new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' })));
+    worker.onmessage = function (e) { var d = e.data, h = pend[d.id]; if (!h) return; if (d.t === 'prog') { h.on && h.on(d); return; } if (d.t === 'rows') { h.rows && h.rows(d); return; } delete pend[d.id]; d.e ? h.rej(new Error(d.e)) : h.res(d.r); };
+    worker.onerror = function () { worker = null; };
+  } catch (e) { worker = null; }
+  return worker;
+}
+FXE.run = function (op, p, size) {
+  if ((size || (p.rows && p.rows.length) || (p.v && p.v.length) || 0) > 20000 && mkWorker()) {
+    return new Promise(function (res, rej) { var id = ++seq; pend[id] = { res: res, rej: rej }; worker.postMessage({ id: id, op: op, p: p }); });
+  }
+  return new Promise(function (res, rej) { setTimeout(function () { try { res(inline[op](p)); } catch (e) { rej(e); } }, 0); });
+};
+
+/* ================= streaming CSV parser (worker-side) ================= */
+function CSVW() {
+  function csv(d) {
+    var file = d.file, head = d.op === 'csvhead', limit = d.limit || 200, delim = d.delim || null;
+    var rd = file.stream().getReader(), dec = new TextDecoder('utf-8'), first = true;
+    var row = [], f = '', inQ = false, quoted = false, batch = [], n = 0, bytes = 0, done = false, lastP = 0, hdr = null, started = Date.now();
+    function endRow() { row.push(f); f = ''; quoted = false; if (row.length === 1 && row[0] === '') { row = []; return; } if (!hdr && d.header !== false) { hdr = row; } else { n++; batch.push(row); } row = []; }
+    function flush(force) { if (batch.length && (force || batch.length >= 2000)) { postMessage({ id: d.id, t: 'rows', rows: batch, n: n }); batch = []; } }
+    function pump() {
+      return rd.read().then(function (r) {
+        var s;
+        if (r.done) { s = dec.decode(); done = true; } else { bytes += r.value.length; s = dec.decode(r.value, { stream: true }); }
+        if (first && s) { if (s.charCodeAt(0) === 0xFEFF) s = s.slice(1); if (!delim) { var l = s.split(/\r?\n/)[0], best = ',', bc = 0;[',', ';', '\t', '|'].forEach(function (x) { var c = l.split(x).length; if (c > bc) { bc = c; best = x; } }); delim = best; } first = false; }
+        for (var i = 0; i < s.length; i++) {
+          var ch = s.charCodeAt(i);
+          if (inQ) { if (ch === 34) { if (s.charCodeAt(i + 1) === 34) { f += '"'; i++; } else inQ = false; } else f += s[i]; continue; }
+          if (ch === 34 && f === '') { inQ = true; quoted = true; continue; }
+          if (s[i] === delim) { row.push(f); f = ''; continue; }
+          if (ch === 10) { endRow(); if (head && n >= limit) { done = true; break; } continue; }
+          if (ch === 13) continue;
+          f += s[i];
+        }
+        if (done && (f !== '' || row.length)) endRow();
+        if (!head) { flush(false); var now = Date.now(); if (now - lastP > 150) { lastP = now; postMessage({ id: d.id, t: 'prog', bytes: bytes, total: file.size, n: n }); } }
+        if (done || (r.done)) { if (head) { try { rd.cancel(); } catch (e) { } postMessage({ id: d.id, r: { header: hdr, rows: batch, delim: delim, n: n, bytes: file.size } }); } else { flush(true); postMessage({ id: d.id, r: { n: n, header: hdr, delim: delim, ms: Date.now() - started } }); } return; }
+        return pump();
+      });
+    }
+    pump().catch(function (e) { postMessage({ id: d.id, e: String(e && e.message || e) }); });
+  }
+}
+
+/* ================= helpers ================= */
+var $ = function (s, r) { return (r || document).querySelector(s); };
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+function isAr() { try { return FH.dir() === 'rtl'; } catch (e) { return document.documentElement.dir === 'rtl'; } }
+function L(en, ar) { return isAr() ? ar : en; }
+function N(n, d) { n = +n; if (!isFinite(n)) return '—'; return n.toLocaleString('en-US', { maximumFractionDigits: d == null ? (Math.abs(n) < 10 ? 1 : 0) : d }); }
+function P(a, b) { return b ? Math.round(a / b * 1000) / 10 : 0; }
+function S(c) { return (FH.store.state[c] || []).filter(function (r) { return !r.archived; }); }
+function ALL(c) { return FH.store.all(c); }
+function pj(rows, f) { var n = rows.length, o = new Array(n); for (var i = 0; i < n; i++) { var r = rows[i], x = {}; for (var j = 0; j < f.length; j++) x[f[j]] = r[f[j]]; o[i] = x; } return o; }
+function clean(s) { return String(s == null ? '' : s).replace(/^\[SAMPLE\]\s*/, ''); }
+function nm(col, id) { var r = id && FH.store.get(col, id); return r ? clean(r.name || r.title || r.woNo || id) : (id || '—'); }
+function days(a, b) { var x = Date.parse(a), y = b == null ? Date.now() : Date.parse(b); return isNaN(x) || isNaN(y) ? null : (y - x) / DAY; }
+function lbl(s) { return String(s == null ? '' : s).replace(/[_-]+/g, ' ').replace(/\b\w/g, function (c) { return c.toUpperCase(); }); }
+function csvDl(name, head, rows) {
+  var t = [head].concat(rows).map(function (r) { return r.map(function (c) { c = String(c == null ? '' : c); return /[",\n;]/.test(c) ? '"' + c.replace(/"/g, '""') + '"' : c; }).join(','); }).join('\r\n');
+  var a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['﻿' + t], { type: 'text/csv;charset=utf-8' })); a.download = name; document.body.appendChild(a); a.click(); setTimeout(function () { a.remove(); URL.revokeObjectURL(a.href); }, 500);
+}
+var DL = {}; /* csv download registry keyed by id */
+function kpi(l, v, sub, tone) { return '<div class="fxe-k ' + (tone || '') + '"><b>' + esc(v) + '</b><span>' + esc(l) + '</span>' + (sub ? '<small>' + esc(sub) + '</small>' : '') + '</div>'; }
+function bars(title, rows, o) {
+  o = o || {}; var mx = Math.max.apply(null, rows.map(function (r) { return r.v; }).concat([1]));
+  return '<section class="fxe-b"><h4>' + esc(title) + '</h4>' + (rows.length ? rows.map(function (r) {
+    return '<div class="fxe-r"><span class="fxe-l" title="' + esc(r.k) + '">' + esc(r.k) + '</span><span class="fxe-bar"><i class="' + (r.tone || '') + '" style="width:' + Math.max(1.5, r.v / mx * 100).toFixed(1) + '%"></i></span><span class="fxe-v">' + esc(r.t != null ? r.t : N(r.v)) + '</span></div>';
+  }).join('') : '<p class="fxe-empty">' + L('No data', 'لا توجد بيانات') + '</p>') + '</section>';
+}
+function table(title, cols, rows, csvName) {
+  var id = 'd' + Math.random().toString(36).slice(2, 8); if (csvName) DL[id] = { n: csvName, h: cols, r: rows };
+  return '<section class="fxe-b fxe-w"><h4>' + esc(title) + (csvName ? ' <button type="button" class="btn fxe-mini" data-fxe-dl="' + id + '">CSV</button>' : '') + '</h4>' +
+    (rows.length ? '<div class="fxe-tw"><table class="fxe-t"><thead><tr>' + cols.map(function (c) { return '<th>' + esc(c) + '</th>'; }).join('') + '</tr></thead><tbody>' +
+      rows.slice(0, 50).map(function (r) { return '<tr>' + r.map(function (c) { return '<td>' + esc(c) + '</td>'; }).join('') + '</tr>'; }).join('') + '</tbody></table></div>' + (rows.length > 50 ? '<small class="fxe-more">' + L('Showing 50 of ', 'عرض 50 من ') + N(rows.length) + '</small>' : '') : '<p class="fxe-empty">' + L('No data', 'لا توجد بيانات') + '</p>') + '</section>';
+}
+function trend(title, ser, fc, unit) {
+  if (!ser || ser.length < 2) return '<section class="fxe-b fxe-w"><h4>' + esc(title) + '</h4><p class="fxe-empty">' + L('Not enough history', 'لا يوجد تاريخ كافٍ') + '</p></section>';
+  var all = ser.map(function (s) { return s.v; }), f = fc ? fc.f : [], tot = ser.length + f.length, mx = Math.max.apply(null, all.concat(f.map(function (x, i) { return x + (fc.sd || 0) * 1.28 * Math.sqrt(i + 1); }), [1])), W = 640, H = 140, px = function (i) { return 8 + i * (W - 16) / Math.max(1, tot - 1); }, py = function (v) { return H - 14 - v / mx * (H - 28); };
+  var d1 = ser.map(function (s, i) { return (i ? 'L' : 'M') + px(i).toFixed(1) + ' ' + py(s.v).toFixed(1); }).join(' ');
+  var d2 = f.length ? 'M' + px(ser.length - 1).toFixed(1) + ' ' + py(all[all.length - 1]).toFixed(1) + f.map(function (x, i) { return ' L' + px(ser.length + i).toFixed(1) + ' ' + py(x).toFixed(1); }).join('') : '';
+  var band = f.length && fc.sd ? 'M' + f.map(function (x, i) { return px(ser.length + i).toFixed(1) + ' ' + py(x + fc.sd * 1.28 * Math.sqrt(i + 1)).toFixed(1); }).join(' L') + f.map(function (x, i) { return ' L' + px(ser.length + f.length - 1 - i).toFixed(1) + ' ' + py(Math.max(0, f[f.length - 1 - i] - fc.sd * 1.28 * Math.sqrt(f.length - i))).toFixed(1); }).join('') + 'Z' : '';
+  var an = (fc && fc.an || []).map(function (a) { return '<circle cx="' + px(a.i).toFixed(1) + '" cy="' + py(a.v).toFixed(1) + '" r="4" class="fxe-an"><title>' + esc(ser[a.i].k + ' · z=' + a.z) + '</title></circle>'; }).join('');
+  return '<section class="fxe-b fxe-w"><h4>' + esc(title) + ' <small>' + esc(ser[0].k + ' → ' + ser[ser.length - 1].k + (f.length ? ' · ' + L('forecast', 'توقع') + ' +' + f.length : '')) + '</small></h4>' +
+    '<svg class="fxe-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" role="img" aria-label="' + esc(title) + '"><path d="' + band + '" class="fxe-band"/><path d="' + d1 + '" class="fxe-line"/><path d="' + d2 + '" class="fxe-fc"/>' + an + '</svg>' +
+    (f.length ? '<small class="fxe-more">' + L('Next periods: ', 'الفترات القادمة: ') + f.map(function (x) { return N(x) + (unit || ''); }).join(' · ') + '</small>' : '') + '</section>';
+}
+function ins(list) {
+  list = list.filter(Boolean); if (!list.length) return '';
+  var rank = { danger: 0, warn: 1, info: 2, ok: 3 }; list.sort(function (a, b) { return rank[a.t] - rank[b.t]; });
+  return '<section class="fxe-ins"><h4>' + L('Key findings', 'أهم النتائج') + '</h4><ul>' + list.slice(0, 8).map(function (i) { return '<li class="' + i.t + '"><i></i>' + esc(i.x) + '</li>'; }).join('') + '</ul></section>';
+}
+function tone(v, bad, warn, inv) { return inv ? (v <= bad ? 'danger' : v <= warn ? 'warn' : 'ok') : (v >= bad ? 'danger' : v >= warn ? 'warn' : 'ok'); }
+function ago(t) { return t == null ? '—' : N(t) + L('d', 'ي'); }
+
+/* ================= section analytics ================= */
+var AN = {};
+AN.followups = async function () {
+  var leads = S('followupLeads'), eq = S('equipment'), now = Date.now(), yr = new Date().getFullYear();
+  var st = await FXE.run('group', { rows: leads, by: 'status' }), isOpen = function (s) { return s !== 'dismissed' && s !== 'converted' && s !== 'won' && s !== 'closed'; };
+  var open = leads.filter(function (l) { return isOpen(l.status); }), conv = leads.filter(function (l) { return l.status === 'converted' || l.status === 'won'; }).length, dis = leads.filter(function (l) { return l.status === 'dismissed'; }).length;
+  var byRule = {}; leads.forEach(function (l) { var k = l.ruleLabel || l.ruleId || '—', r = byRule[k] || (byRule[k] = { n: 0, c: 0, d: 0, o: 0 }); r.n++; if (l.status === 'converted' || l.status === 'won') r.c++; else if (l.status === 'dismissed') r.d++; else r.o++; });
+  var rules = Object.keys(byRule).map(function (k) { var r = byRule[k]; return [k, r.n, r.o, r.c, r.d, P(r.c, r.c + r.d) + '%', P(r.d, r.n) + '%']; }).sort(function (a, b) { return b[1] - a[1]; });
+  var noisy = rules.filter(function (r) { return r[1] >= 5 && parseFloat(r[6]) >= 70; });
+  var age = [0, 0, 0, 0], ab = ['0-7d', '8-30d', '31-90d', '>90d']; open.forEach(function (l) { var a = days(l.createdAt) || 0; age[a <= 7 ? 0 : a <= 30 ? 1 : a <= 90 ? 2 : 3]++; });
+  var flagged = new Set(leads.map(function (l) { return l.equipmentId; })), bands = [[0, 9], [10, 14], [15, 19], [20, 24], [25, 99]], bc = bands.map(function () { return { n: 0, f: 0 }; });
+  eq.forEach(function (e) { var a = e.installYear ? yr - +e.installYear : null; if (a == null) return; var i = bands.findIndex(function (b) { return a >= b[0] && a <= b[1]; }); if (i >= 0) { bc[i].n++; if (flagged.has(e.id)) bc[i].f++; } });
+  var old = bc.slice(2).reduce(function (s, b) { return { n: s.n + b.n, f: s.f + b.f }; }, { n: 0, f: 0 });
+  var acc = {}; open.forEach(function (l) { acc[l.accountId] = (acc[l.accountId] || 0) + 1; });
+  var topAcc = Object.keys(acc).map(function (k) { return { k: nm('accounts', k), v: acc[k] }; }).sort(function (a, b) { return b.v - a.v; }).slice(0, 8);
+  var ser = await FXE.run('series', { rows: leads, date: 'createdAt', bucket: 'month' }), fc = ser.length > 3 ? await FXE.run('forecast', { v: ser.map(function (s) { return s.v; }), h: 3 }) : null;
+  if (fc) fc.an = await FXE.run('anomalies', { v: ser.map(function (s) { return s.v; }) });
+  var stale = open.filter(function (l) { return (days(l.createdAt) || 0) > 30; }).length;
+  return {
+    kpis: [kpi(L('Leads', 'العملاء المحتملون'), N(leads.length)), kpi(L('Open', 'مفتوحة'), N(open.length), P(open.length, leads.length) + '%'), kpi(L('Conversion', 'نسبة التحويل'), P(conv, conv + dis) + '%', conv + '/' + (conv + dis) + L(' decided', ' محسومة'), tone(P(conv, conv + dis), 15, 30, true)), kpi(L('Dismissed', 'مرفوضة'), N(dis), P(dis, leads.length) + '%'), kpi(L('Stale >30d', 'متأخرة >30ي'), N(stale), '', stale ? 'warn' : 'ok'), kpi(L('Aged ≥15y units uncovered', 'وحدات ≥15 سنة بلا متابعة'), N(old.n - old.f), P(old.n - old.f, old.n) + '%', old.n - old.f ? 'danger' : 'ok')],
+    ins: ins([old.n - old.f > 0 && { t: 'danger', x: L(old.n - old.f + ' units aged ≥15 years have no follow-up lead — modernization pipeline gap.', old.n - old.f + ' وحدة عمرها ≥15 سنة بدون متابعة — فجوة في فرص التحديث.') }, noisy.length && { t: 'warn', x: L('Noisy rules (≥70% dismissed): ' + noisy.map(function (r) { return r[0]; }).join(', ') + ' — tune thresholds.', 'قواعد كثيرة الرفض (≥70%): ' + noisy.map(function (r) { return r[0]; }).join('، ') + ' — راجع الحدود.') }, stale && { t: 'warn', x: L(stale + ' open leads older than 30 days.', stale + ' عميل محتمل مفتوح أقدم من 30 يوماً.') }, conv + dis >= 5 && { t: P(conv, conv + dis) < 15 ? 'warn' : 'ok', x: L('Decided-lead conversion is ' + P(conv, conv + dis) + '%.', 'نسبة التحويل للمحسوم ' + P(conv, conv + dis) + '%.') }, fc && fc.trend > 0.5 && { t: 'info', x: L('Lead generation is trending up (+' + N(fc.trend) + '/month).', 'توليد العملاء المحتملين في صعود (+' + N(fc.trend) + '/شهر).') }]),
+    blocks: [bars(L('By status', 'حسب الحالة'), st.groups.map(function (g) { return { k: lbl(g.k), v: g.n, tone: g.k === 'dismissed' ? 'danger' : g.k === 'converted' ? 'ok' : '' }; })), bars(L('Open-lead aging', 'أعمار المتابعات المفتوحة'), ab.map(function (a, i) { return { k: a, v: age[i], tone: i > 1 ? 'danger' : i ? 'warn' : '' }; })), bars(L('Fleet age vs. coverage', 'عمر المعدات مقابل التغطية'), bands.map(function (b, i) { return { k: b[1] > 90 ? '25y+' : b[0] + '-' + b[1] + 'y', v: bc[i].n, t: bc[i].f + '/' + bc[i].n + ' ' + L('covered', 'مغطاة'), tone: i > 1 && bc[i].n - bc[i].f ? 'warn' : '' }; })), bars(L('Top accounts by open leads', 'أعلى الحسابات بمتابعات مفتوحة'), topAcc), trend(L('Leads created / month', 'العملاء المحتملون / شهر'), ser, fc), table(L('Rule effectiveness', 'فعالية القواعد'), [L('Rule', 'القاعدة'), L('Total', 'الإجمالي'), L('Open', 'مفتوح'), L('Converted', 'محوّل'), L('Dismissed', 'مرفوض'), L('Conv. of decided', 'تحويل المحسوم'), L('Dismiss rate', 'نسبة الرفض')], rules, 'followup-rules.csv')]
+  };
+};
+AN.handoffs = async function () {
+  var H = S('handoffs'), now = Date.now(), done = function (h) { return h.status === 'completed' || h.status === 'closed' || h.status === 'delivered'; };
+  var act = H.filter(function (h) { return !done(h); }), cyc = H.filter(done).map(function (h) { return days(h.createdAt, h.updatedAt); }).filter(function (x) { return x != null; });
+  var q = cyc.length ? await FXE.run('quant', { v: cyc, ps: [.5, .9] }) : null, chk = 0, chkD = 0, ack = 0, ackD = 0, risks = [], overdue = [], stalled = [];
+  H.forEach(function (h) {
+    (h.checklist || []).forEach(function (c) { chk++; if (c.done) chkD++; }); (h.acknowledgements || []).forEach(function (a) { ack++; if (a.acknowledged) ackD++; });
+    if (!done(h)) {
+      (h.risks || []).forEach(function (r) { risks.push([nm('accounts', h.accountId), r.severity || '', clean(r.text)]); });
+      (h.commitments || []).forEach(function (c) { if (!c.dropped && c.dueDate && c.dueDate < new Date().toISOString().slice(0, 10)) overdue.push([nm('accounts', h.accountId), clean(c.title), c.side, c.dueDate, N(days(c.dueDate))]); });
+      if ((days(h.updatedAt) || 0) > 14) stalled.push([nm('accounts', h.accountId), lbl(h.status), N(days(h.updatedAt)), N((h.checklist || []).filter(function (c) { return !c.done; }).length)]);
+    }
+  });
+  var by = await FXE.run('group', { rows: H, by: 'status' }), own = {}; act.forEach(function (h) { own[h.ownerId] = (own[h.ownerId] || 0) + 1; });
+  var pend = {}; act.forEach(function (h) { (h.acknowledgements || []).forEach(function (a) { if (!a.acknowledged) pend[a.department] = (pend[a.department] || 0) + 1; }); });
+  var bott = Object.keys(pend).sort(function (a, b) { return pend[b] - pend[a]; })[0], hi = risks.filter(function (r) { return /high|critical/i.test(r[1]); }).length;
+  return {
+    kpis: [kpi(L('Handoffs', 'التسليمات'), N(H.length)), kpi(L('Active', 'نشطة'), N(act.length)), kpi(L('Checklist done', 'اكتمال القائمة'), P(chkD, chk) + '%', chkD + '/' + chk, tone(P(chkD, chk), 40, 70, true)), kpi(L('Dept. acks', 'اعتماد الأقسام'), P(ackD, ack) + '%', ackD + '/' + ack, tone(P(ackD, ack), 40, 70, true)), kpi(L('Median cycle', 'متوسط الدورة (وسيط)'), q ? ago(q[.5]) : '—', q ? 'p90 ' + ago(q[.9]) : ''), kpi(L('Overdue commitments', 'التزامات متأخرة'), N(overdue.length), '', overdue.length ? 'danger' : 'ok')],
+    ins: ins([overdue.length && { t: 'danger', x: L(overdue.length + ' commitments are past due.', overdue.length + ' التزام تجاوز موعده.') }, hi && { t: 'danger', x: L(hi + ' high/critical risks open on active handoffs.', hi + ' مخاطر عالية/حرجة مفتوحة على تسليمات نشطة.') }, bott && { t: 'warn', x: L('Bottleneck: ' + bott + ' has ' + pend[bott] + ' pending acknowledgements.', 'عنق الزجاجة: قسم ' + bott + ' لديه ' + pend[bott] + ' اعتماد معلّق.') }, stalled.length && { t: 'warn', x: L(stalled.length + ' active handoffs untouched >14 days.', stalled.length + ' تسليم نشط بلا تحديث >14 يوماً.') }, P(chkD, chk) >= 80 && { t: 'ok', x: L('Checklist completion is healthy (' + P(chkD, chk) + '%).', 'اكتمال القوائم جيد (' + P(chkD, chk) + '%).') }]),
+    blocks: [bars(L('By status', 'حسب الحالة'), by.groups.map(function (g) { return { k: lbl(g.k), v: g.n }; })), bars(L('Pending acknowledgements by department', 'اعتمادات معلقة حسب القسم'), Object.keys(pend).map(function (k) { return { k: k, v: pend[k], tone: 'warn' }; }).sort(function (a, b) { return b.v - a.v; })), bars(L('Active load per owner', 'حمل المسؤولين'), Object.keys(own).map(function (k) { return { k: nm('users', k), v: own[k] }; }).sort(function (a, b) { return b.v - a.v; }).slice(0, 8)), table(L('Overdue commitments', 'الالتزامات المتأخرة'), [L('Account', 'الحساب'), L('Commitment', 'الالتزام'), L('Side', 'الطرف'), L('Due', 'الاستحقاق'), L('Days late', 'أيام التأخير')], overdue, 'handoff-overdue.csv'), table(L('Open risks', 'المخاطر المفتوحة'), [L('Account', 'الحساب'), L('Severity', 'الخطورة'), L('Risk', 'الخطر')], risks, 'handoff-risks.csv'), table(L('Stalled handoffs', 'تسليمات متوقفة'), [L('Account', 'الحساب'), L('Status', 'الحالة'), L('Idle days', 'أيام بلا تحديث'), L('Open checklist', 'بنود مفتوحة')], stalled, 'handoff-stalled.csv')]
+  };
+};
+AN.maintenance = async function () {
+  var W = S('workOrders'), PM = S('pmPlans'), SP = S('spareParts'), T = S('technicians'), now = Date.now(), today = new Date().toISOString().slice(0, 10);
+  if (!W.length && !PM.length) return { kpis: [], ins: '', blocks: ['<p class="fxe-empty">' + L('No maintenance data yet — create work orders or PM plans, or import them.', 'لا توجد بيانات صيانة بعد — أنشئ أوامر عمل أو خطط صيانة أو استوردها.') + '</p>'] };
+  var openS = ['new', 'scheduled', 'dispatched', 'on_site', 'in_progress', 'waiting_parts'], isO = function (w) { return openS.indexOf(w.status) > -1; };
+  var open = W.filter(isO), fin = W.filter(function (w) { return !isO(w) && w.status !== 'cancelled'; });
+  var comp = function (w) { return w.completedAt || w.closedAt || w.updatedAt; };
+  var mttr = fin.map(function (w) { var d = days(w.reportedAt || w.createdAt, comp(w)); return d == null ? null : d * 24; }).filter(function (x) { return x != null && x >= 0; });
+  var mq = mttr.length ? await FXE.run('quant', { v: mttr, ps: [.5, .9] }) : null;
+  var breach = W.filter(function (w) { if (!w.slaDue) return false; var end = isO(w) ? now : Date.parse(comp(w)); return end > Date.parse(w.slaDue); }), slaN = W.filter(function (w) { return w.slaDue; }).length;
+  var reactive = W.filter(function (w) { return w.type !== 'preventive' && w.type !== 'inspection' && w.type !== 'survey'; }), cb = W.filter(function (w) { return w.type === 'callback'; });
+  var recent = reactive.filter(function (w) { return (days(w.reportedAt || w.createdAt) || 0) <= 90; }), bad = {}; recent.forEach(function (w) { var k = w.equipmentId || w.buildingId; if (k) { var r = bad[k] || (bad[k] = { n: 0, b: w.buildingId, e: w.equipmentId }); r.n++; } });
+  var badL = Object.keys(bad).filter(function (k) { return bad[k].n >= 3; }).map(function (k) { return [bad[k].e ? nm('equipment', bad[k].e) : '—', nm('buildings', bad[k].b), bad[k].n]; }).sort(function (a, b) { return b[2] - a[2]; });
+  var pmOver = PM.filter(function (p) { return p.active !== false && p.nextDue && p.nextDue < today; }), pmAct = PM.filter(function (p) { return p.active !== false; }).length;
+  var cap = {}; PM.forEach(function (p) { if (p.active !== false && p.nextDue && p.nextDue >= today && p.nextDue <= new Date(now + 30 * DAY).toISOString().slice(0, 10)) { var k = p.techId || ''; cap[k] = (cap[k] || 0) + (+p.estHours || 2); } });
+  var low = SP.filter(function (p) { var q = +(p.qty != null ? p.qty : p.stock != null ? p.stock : p.onHand), m = +(p.minQty != null ? p.minQty : p.reorderLevel != null ? p.reorderLevel : p.min); return isFinite(q) && isFinite(m) && q <= m; });
+  var rev = 0; W.forEach(function (w) { if (w.billable) rev += (+w.labourHours || 0) * (+w.labourRate || 0) + (+w.calloutFee || 0) + (w.parts || []).reduce(function (s, x) { return s + (+x.qty || 1) * (+x.price || +x.unitPrice || 0); }, 0); });
+  var byT = await FXE.run('group', { rows: pj(W, ['type']), by: 'type' }), byF = await FXE.run('group', { rows: pj(reactive, ['fault']), by: 'fault', top: 8 }), ser = await FXE.run('series', { rows: pj(reactive, ['reportedAt']), date: 'reportedAt', bucket: 'month' });
+  var fc = ser.length > 3 ? await FXE.run('forecast', { v: ser.map(function (s) { return s.v; }), h: 3 }) : null; if (fc) fc.an = await FXE.run('anomalies', { v: ser.map(function (s) { return s.v; }) });
+  var tl = {}; open.forEach(function (w) { var k = w.techId || ''; tl[k] = (tl[k] || 0) + 1; });
+  return {
+    kpis: [kpi(L('Work orders', 'أوامر العمل'), N(W.length), N(open.length) + L(' open', ' مفتوح')), kpi(L('SLA breach', 'خرق الـSLA'), P(breach.length, slaN) + '%', breach.length + '/' + slaN, tone(P(breach.length, slaN), 15, 5)), kpi(L('MTTR (median)', 'MTTR (وسيط)'), mq ? N(mq[.5]) + 'h' : '—', mq ? 'p90 ' + N(mq[.9]) + 'h' : ''), kpi(L('Callback rate', 'نسبة الإعادة'), P(cb.length, reactive.length) + '%', cb.length + '/' + reactive.length, tone(P(cb.length, reactive.length), 20, 10)), kpi(L('PM overdue', 'صيانة وقائية متأخرة'), P(pmOver.length, pmAct) + '%', pmOver.length + '/' + pmAct, tone(P(pmOver.length, pmAct), 15, 5)), kpi(L('Low stock parts', 'قطع منخفضة'), N(low.length), '', low.length ? 'warn' : 'ok'), kpi(L('Billable', 'قابل للفوترة'), N(rev), 'SAR')],
+    ins: ins([breach.length && { t: P(breach.length, slaN) >= 15 ? 'danger' : 'warn', x: L(breach.length + ' work orders breached SLA (' + P(breach.length, slaN) + '%).', breach.length + ' أمر عمل تجاوز الـSLA (' + P(breach.length, slaN) + '%).') }, badL.length && { t: 'danger', x: L(badL.length + ' "bad actor" assets with ≥3 faults in 90 days — top: ' + badL[0][0] + '.', badL.length + ' أصول متكررة الأعطال (≥3 في 90 يوماً) — الأعلى: ' + badL[0][0] + '.') }, pmOver.length && { t: 'warn', x: L(pmOver.length + ' PM plans are overdue.', pmOver.length + ' خطة صيانة وقائية متأخرة.') }, (tl[''] || 0) && { t: 'warn', x: L(tl[''] + ' open orders have no technician.', tl[''] + ' أمر مفتوح بدون فني.') }, low.length && { t: 'warn', x: L(low.length + ' spare parts at/below reorder level.', low.length + ' قطعة غيار عند/تحت حد إعادة الطلب.') }, fc && fc.an && fc.an.length && { t: 'info', x: L('Fault-volume anomaly in ' + ser[fc.an[fc.an.length - 1].i].k + '.', 'شذوذ في حجم الأعطال في ' + ser[fc.an[fc.an.length - 1].i].k + '.') }]),
+    blocks: [bars(L('Orders by type', 'الأوامر حسب النوع'), byT.groups.map(function (g) { return { k: lbl(g.k), v: g.n }; })), bars(L('Top fault categories', 'أعلى فئات الأعطال'), byF.groups.map(function (g) { return { k: g.k, v: g.n }; })), bars(L('Open orders per technician', 'أوامر مفتوحة لكل فني'), Object.keys(tl).map(function (k) { return { k: k ? nm('technicians', k) : L('Unassigned', 'غير مسند'), v: tl[k], tone: k ? '' : 'danger' }; }).sort(function (a, b) { return b.v - a.v; }).slice(0, 8)), bars(L('PM load next 30 days (hours)', 'حمل الصيانة الوقائية 30 يوماً (ساعات)'), Object.keys(cap).map(function (k) { return { k: k ? nm('technicians', k) : L('Unassigned', 'غير مسند'), v: cap[k], t: N(cap[k]) + 'h', tone: cap[k] > 120 ? 'danger' : '' }; }).sort(function (a, b) { return b.v - a.v; }).slice(0, 8)), trend(L('Reactive faults / month', 'الأعطال الطارئة / شهر'), ser, fc), table(L('Bad-actor assets (90d)', 'أصول متكررة الأعطال (90 يوماً)'), [L('Asset', 'الأصل'), L('Building', 'المبنى'), L('Faults', 'الأعطال')], badL, 'bad-actors.csv'), table(L('Parts at/below reorder', 'قطع تحت حد الطلب'), [L('Part', 'القطعة'), L('Qty', 'الكمية'), L('Min', 'الحد')], low.map(function (p) { return [clean(p.name || p.partNo), p.qty != null ? p.qty : p.stock != null ? p.stock : p.onHand, p.minQty != null ? p.minQty : p.reorderLevel != null ? p.reorderLevel : p.min]; }), 'low-stock.csv')]
+  };
+};
+AN.documents = async function () {
+  var D = S('documents'), now = Date.now(), sz = function (d) { var v = (d.versions || []).slice(-1)[0]; return v ? +v.sizeBytes || 0 : 0; }, tot = 0, totAll = 0;
+  D.forEach(function (d) { tot += sz(d); (d.versions || []).forEach(function (v) { totAll += +v.sizeBytes || 0; }); });
+  var stale = D.filter(function (d) { return (days(d.updatedAt) || 0) > 180; }), orphan = D.filter(function (d) { return !(d.links || []).length; }), churn = D.reduce(function (s, d) { return s + (d.versions || []).length; }, 0);
+  var exp = D.filter(function (d) { var e = d.expiresAt || d.validUntil || d.expiryDate; return e && Date.parse(e) < now + 30 * DAY; });
+  var rows = D.map(function (d) { var v = (d.versions || []).slice(-1)[0] || {}; return { id: d.id, t: d.title, c: v.checksum || v.hash || '', f: v.fileName || '' }; });
+  var dp = await FXE.run('dupes', { rows: rows, keys: ['t'] }), dc = await FXE.run('dupes', { rows: rows.filter(function (r) { return r.c; }), keys: ['c'] });
+  var byC = await FXE.run('group', { rows: D, by: 'category' }), byF = await FXE.run('group', { rows: D, by: 'confidentiality' }), ser = await FXE.run('series', { rows: D, date: 'createdAt', bucket: 'month' });
+  var fc = ser.length > 3 ? await FXE.run('forecast', { v: ser.map(function (s) { return s.v; }), h: 3 }) : null;
+  var big = D.map(function (d) { return [clean(d.title), d.category, N(sz(d) / 1024) + ' KB', (d.versions || []).length]; }).sort(function (a, b) { return parseFloat(b[2].replace(/,/g, '')) - parseFloat(a[2].replace(/,/g, '')); });
+  var dupL = dp.groups.concat(dc.groups).map(function (g) { return [g.k.slice(0, 60), g.n, g.ids.join(', ')]; });
+  return {
+    kpis: [kpi(L('Documents', 'المستندات'), N(D.length)), kpi(L('Current size', 'الحجم الحالي'), N(tot / 1048576, 2) + ' MB', L('all versions ', 'كل الإصدارات ') + N(totAll / 1048576, 2) + ' MB'), kpi(L('Avg versions', 'متوسط الإصدارات'), N(D.length ? churn / D.length : 0)), kpi(L('Stale >180d', 'قديمة >180ي'), N(stale.length), P(stale.length, D.length) + '%', stale.length ? 'warn' : 'ok'), kpi(L('Unlinked', 'غير مرتبطة'), N(orphan.length), P(orphan.length, D.length) + '%', orphan.length ? 'warn' : 'ok'), kpi(L('Duplicate groups', 'مجموعات مكررة'), N(dp.total + dc.total), '', dp.total + dc.total ? 'danger' : 'ok')],
+    ins: ins([dp.total + dc.total && { t: 'warn', x: L((dp.total + dc.total) + ' duplicate groups (same title or checksum) wasting storage.', (dp.total + dc.total) + ' مجموعة مستندات مكررة (نفس العنوان/البصمة).') }, orphan.length && { t: 'warn', x: L(orphan.length + ' documents are not linked to any record.', orphan.length + ' مستند غير مرتبط بأي سجل.') }, exp.length && { t: 'danger', x: L(exp.length + ' documents expire within 30 days.', exp.length + ' مستند ينتهي خلال 30 يوماً.') }, stale.length && { t: 'info', x: L(stale.length + ' documents untouched for 6+ months — archive candidates.', stale.length + ' مستند بلا تحديث 6+ أشهر — مرشحة للأرشفة.') }]),
+    blocks: [bars(L('By category', 'حسب الفئة'), byC.groups.map(function (g) { return { k: g.k, v: g.n }; })), bars(L('By confidentiality', 'حسب السرية'), byF.groups.map(function (g) { return { k: g.k, v: g.n, tone: g.k === 'Restricted' ? 'danger' : '' }; })), trend(L('Uploads / month', 'المستندات المرفوعة / شهر'), ser, fc), table(L('Largest documents', 'أكبر المستندات'), [L('Title', 'العنوان'), L('Category', 'الفئة'), L('Size', 'الحجم'), L('Versions', 'الإصدارات')], big.slice(0, 50), 'largest-docs.csv'), table(L('Duplicate candidates', 'مرشحات التكرار'), [L('Key', 'المفتاح'), L('Count', 'العدد'), L('IDs', 'المعرفات')], dupL, 'duplicate-docs.csv')]
+  };
+};
+/* referential integrity + relationship graph (Integration Hub) */
+var REF = { accountId: 'accounts', buildingId: 'buildings', equipmentId: 'equipment', opportunityId: 'opportunities', contactId: 'contacts', tenderId: 'tenders', quoteId: 'quotes', contractId: 'contracts', pmPlanId: 'pmPlans', partId: 'spareParts', techId: 'technicians', ownerId: 'users', userId: 'users', documentIds: 'documents' };
+FXE.integrity = function () {
+  var cols = FH.store.COLLECTIONS.filter(function (c) { return c !== 'audit' && c !== 'notifications' && c !== 'users'; }), out = [], deg = {}, tot = 0;
+  cols.forEach(function (c) {
+    var rows = ALL(c), bad = {}; tot += rows.length;
+    for (var i = 0; i < rows.length; i++) {
+      var r = rows[i];
+      for (var k in REF) {
+        var v = r[k]; if (v == null || v === '') continue; var tg = REF[k], ids = Array.isArray(v) ? v : [v];
+        for (var j = 0; j < ids.length; j++) { if (typeof ids[j] !== 'string') continue; if (k === 'ownerId' || k === 'userId') { if (!FH.store.get('users', ids[j])) (bad[k] = bad[k] || []).push(r.id); } else if (!FH.store.get(tg, ids[j])) (bad[k] = bad[k] || []).push(r.id); else if (k === 'accountId' && c !== 'accounts') deg[ids[j]] = (deg[ids[j]] || 0) + 1; }
+      }
+    }
+    Object.keys(bad).forEach(function (k) { out.push({ c: c, f: k, n: bad[k].length, ids: bad[k].slice(0, 5) }); });
+  });
+  return { dangling: out, deg: deg, tot: tot };
+};
+AN.links = async function () {
+  var r = FXE.integrity(), tot = r.dangling.reduce(function (s, d) { return s + d.n; }, 0), hubs = Object.keys(r.deg).map(function (k) { return { k: nm('accounts', k), v: r.deg[k] }; }).sort(function (a, b) { return b.v - a.v; }).slice(0, 10);
+  var noAcc = S('accounts').filter(function (a) { return !r.deg[a.id]; });
+  var cov = FH.store.COLLECTIONS.filter(function (c) { return c !== 'audit' && c !== 'users' && c !== 'notifications'; }).map(function (c) { return { k: c, v: ALL(c).length }; }).filter(function (x) { return x.v; }).sort(function (a, b) { return b.v - a.v; });
+  return {
+    kpis: [kpi(L('Records scanned', 'سجلات مفحوصة'), N(r.tot)), kpi(L('Broken references', 'مراجع مكسورة'), N(tot), '', tot ? 'danger' : 'ok'), kpi(L('Accounts with no activity', 'حسابات بلا أي ارتباط'), N(noAcc.length), '', noAcc.length ? 'warn' : 'ok'), kpi(L('Integrity', 'السلامة'), r.tot ? N(100 - P(tot, r.tot), 1) + '%' : '—', '', tot ? 'warn' : 'ok')],
+    ins: ins([tot && { t: 'danger', x: L(tot + ' references point to records that do not exist (' + r.dangling.length + ' field groups).', tot + ' مرجع يشير لسجلات غير موجودة (' + r.dangling.length + ' مجموعة حقول).') }, noAcc.length && { t: 'warn', x: L(noAcc.length + ' accounts have no linked buildings, contacts, deals or documents.', noAcc.length + ' حساب بدون مبانٍ أو جهات اتصال أو فرص أو مستندات.') }, !tot && { t: 'ok', x: L('All cross-record references resolve correctly.', 'كل المراجع بين السجلات سليمة.') }]),
+    blocks: [bars(L('Records per collection', 'السجلات لكل مجموعة'), cov), bars(L('Most connected accounts', 'أكثر الحسابات ارتباطاً'), hubs), table(L('Broken references', 'المراجع المكسورة'), [L('Collection', 'المجموعة'), L('Field', 'الحقل'), L('Count', 'العدد'), L('Sample IDs', 'أمثلة')], r.dangling.map(function (d) { return [d.c, d.f, d.n, d.ids.join(', ')]; }), 'broken-refs.csv')]
+  };
+};
+/* Reports: data quality + generic pivot / trend / forecast */
+function fieldKinds(rows) {
+  var kinds = {}, n = Math.min(rows.length, 300);
+  for (var i = 0; i < n; i++) { var r = rows[i]; for (var k in r) { var v = r[k]; if (v == null || v === '' || typeof v === 'object') continue; var t = typeof v === 'number' ? 'num' : (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v) && !isNaN(Date.parse(v))) ? 'date' : typeof v === 'boolean' ? 'cat' : 'cat'; (kinds[k] = kinds[k] || {})[t] = (kinds[k][t] || 0) + 1; } }
+  var out = {}; Object.keys(kinds).forEach(function (k) { var o = kinds[k], b = Object.keys(o).sort(function (a, c) { return o[c] - o[a]; })[0]; out[k] = b; });
+  return out;
+}
+AN.reports = async function () {
+  var cols = FH.store.COLLECTIONS.filter(function (c) { return c !== 'audit' && c !== 'notifications' && c !== 'users' && ALL(c).length; });
+  var q = [], dupAll = 0;
+  for (var ci = 0; ci < cols.length; ci++) {
+    var c = cols[ci], rows = ALL(c), kinds = fieldKinds(rows), sample = rows.length > 5000 ? rows.filter(function (_, i) { return i % Math.ceil(rows.length / 5000) === 0; }) : rows;
+    var miss = Object.keys(kinds).map(function (k) { var m = 0; sample.forEach(function (r) { var v = r[k]; if (v == null || v === '') m++; }); return [k, P(m, sample.length)]; }).filter(function (x) { return x[1] >= 10; }).sort(function (a, b) { return b[1] - a[1]; });
+    var key = ['email', 'serialPlaceholder', 'woNo', 'name', 'title'].filter(function (k) { return kinds[k]; })[0], d = key ? await FXE.run('dupes', { rows: pj(rows, ['id', key]), keys: [key] }, rows.length) : { total: 0, rowsInGroups: 0 };
+    dupAll += d.total; q.push({ c: c, n: rows.length, miss: miss.slice(0, 3), dup: d.total, key: key });
+  }
+  var worst = []; q.forEach(function (x) { x.miss.forEach(function (m) { worst.push([x.c, m[0], m[1] + '%']); }); });
+  var totalRows = q.reduce(function (s, x) { return s + x.n; }, 0);
+  return {
+    kpis: [kpi(L('Collections', 'المجموعات'), N(cols.length)), kpi(L('Total records', 'إجمالي السجلات'), N(totalRows)), kpi(L('Duplicate groups', 'مجموعات مكررة'), N(dupAll), '', dupAll ? 'warn' : 'ok'), kpi(L('Sparse fields (≥10% empty)', 'حقول ناقصة (≥10%)'), N(worst.length), '', worst.length ? 'warn' : 'ok')],
+    ins: ins([dupAll && { t: 'warn', x: L(dupAll + ' duplicate groups across collections — review before reporting.', dupAll + ' مجموعة مكررة عبر المجموعات — راجعها قبل التقارير.') }, worst.length && { t: 'info', x: L(worst.length + ' fields are ≥10% empty; analysis on them may be biased.', worst.length + ' حقل فارغ ≥10% وقد يتحيّز التحليل عليها.') }]),
+    blocks: [bars(L('Records per collection', 'السجلات لكل مجموعة'), q.map(function (x) { return { k: x.c, v: x.n }; }).sort(function (a, b) { return b.v - a.v; })), table(L('Duplicates by collection', 'التكرار حسب المجموعة'), [L('Collection', 'المجموعة'), L('Key field', 'حقل المفتاح'), L('Duplicate groups', 'مجموعات مكررة'), L('Records', 'السجلات')], q.map(function (x) { return [x.c, x.key || '—', x.dup, x.n]; }), 'dq-duplicates.csv'), table(L('Sparse fields', 'الحقول الناقصة'), [L('Collection', 'المجموعة'), L('Field', 'الحقل'), L('Empty', 'فارغ')], worst, 'dq-sparse.csv'), pivotUI(cols)]
+  };
+};
+/* pivot builder */
+function pivotUI(cols) {
+  return '<section class="fxe-b fxe-w fxe-pv"><h4>' + L('Pivot, trend & forecast builder', 'منشئ المحاور والاتجاهات والتوقعات') + '</h4><div class="fxe-form">' +
+    '<label>' + L('Data', 'البيانات') + '<select id="fxe-pc">' + cols.map(function (c) { return '<option>' + c + '</option>'; }).join('') + '</select></label>' +
+    '<label>' + L('Group by', 'تجميع حسب') + '<select id="fxe-pg"></select></label><label>' + L('Bucket', 'الفترة') + '<select id="fxe-pb"><option value="">—</option><option>month</option><option>week</option><option>day</option><option>year</option></select></label>' +
+    '<label>' + L('Measure', 'القياس') + '<select id="fxe-pm"></select></label><label>' + L('Aggregate', 'التجميع') + '<select id="fxe-pa"><option value="sum">sum</option><option value="avg">avg</option><option value="p50">median</option><option value="p90">p90</option><option value="max">max</option><option value="min">min</option></select></label>' +
+    '<label>' + L('Date field (trend)', 'حقل التاريخ (اتجاه)') + '<select id="fxe-pd"></select></label><button type="button" class="btn btn-primary" id="fxe-prun">' + L('Run', 'تشغيل') + '</button></div><div id="fxe-pout"></div></section>';
+}
+function pivotWire(root) {
+  var pc = $('#fxe-pc', root); if (!pc) return;
+  function fill() {
+    var rows = ALL(pc.value), k = fieldKinds(rows), keys = Object.keys(k);
+    $('#fxe-pg', root).innerHTML = keys.filter(function (x) { return k[x] !== 'num' || /status|stage|type|year|id$/i.test(x); }).concat(keys.filter(function (x) { return k[x] === 'date'; })).filter(function (x, i, a) { return a.indexOf(x) === i; }).map(function (x) { return '<option>' + esc(x) + '</option>'; }).join('');
+    $('#fxe-pm', root).innerHTML = '<option value="">' + L('Count', 'عدد') + '</option>' + keys.filter(function (x) { return k[x] === 'num'; }).map(function (x) { return '<option>' + esc(x) + '</option>'; }).join('');
+    $('#fxe-pd', root).innerHTML = '<option value="">—</option>' + keys.filter(function (x) { return k[x] === 'date'; }).map(function (x) { return '<option>' + esc(x) + '</option>'; }).join('');
+    var d = keys.filter(function (x) { return k[x] === 'date'; }); if (d.length) $('#fxe-pd', root).value = d.indexOf('createdAt') > -1 ? 'createdAt' : d[0];
+  }
+  pc.addEventListener('change', fill); fill();
+  $('#fxe-prun', root).addEventListener('click', async function () {
+    var pf, pr, out = $('#fxe-pout', root), t0 = performance.now(), c = pc.value, rows = ALL(c), g = $('#fxe-pg', root).value, m = $('#fxe-pm', root).value, a = $('#fxe-pa', root).value, d = $('#fxe-pd', root).value, b = $('#fxe-pb', root).value;
+    out.innerHTML = '<p class="fxe-empty">' + L('Computing…', 'جارٍ الحساب…') + '</p>';
+    var meas = m ? [{ f: m, a: a }] : [], key = m ? m + '.' + a : null, pf = [g].concat(m ? [m] : []).concat(d ? [d] : []), pr = pj(rows, pf), res = await FXE.run('group', { rows: pr, by: g, bucket: b || null, measures: meas, top: 60, sort: key || 'n' }, rows.length);
+    var html = bars(g + ' · ' + (m ? m + ' ' + a : L('count', 'عدد')), (b ? res.groups.slice(-15) : res.groups.slice(0, 15)).map(function (x) { return { k: String(x.k), v: m ? x.m[key] || 0 : x.n, t: m ? N(x.m[key]) : N(x.n) }; }));
+    html += table(L('Result', 'النتيجة') + ' (' + N(res.total) + ' ' + L('groups', 'مجموعة') + ')', [g, L('Rows', 'الصفوف')].concat(m ? [m + ' ' + a] : []), res.groups.map(function (x) { return [x.k, x.n].concat(m ? [N(x.m[key], 2)] : []); }), 'pivot-' + c + '.csv');
+    if (d) {
+      var ser = await FXE.run('series', { rows: pr, date: d, f: m || null, a: a === 'avg' ? 'avg' : 'sum', bucket: b || 'month' }, rows.length), fc = ser.length > 3 ? await FXE.run('forecast', { v: ser.map(function (s) { return s.v; }), h: 3 }) : null;
+      if (fc) fc.an = await FXE.run('anomalies', { v: ser.map(function (s) { return s.v; }) });
+      html += trend(d + ' · ' + (m || L('count', 'عدد')), ser, fc);
+    }
+    out.innerHTML = html + '<small class="fxe-more">' + N(rows.length) + L(' rows · ', ' صف · ') + Math.round(performance.now() - t0) + ' ms</small>';
+  });
+}
+
+/* ===== phase 2 sections: accounts, contacts, buildings, opportunities, tenders, quotes ===== */
+function grp(rows, by, top) { return FXE.run('group', { rows: pj(rows, [by]), by: by, top: top }, rows.length); }
+function bg(g, tn) { return g.groups.map(function (x) { return { k: lbl(x.k), v: x.n, tone: tn && tn(x.k) }; }); }
+function sumBy(rows, kf, vf) { var m = {}; rows.forEach(function (r) { var k = kf(r); m[k] = (m[k] || 0) + (+vf(r) || 0); }); return m; }
+function topL(m, nmf, n) { return Object.keys(m).map(function (k) { return { k: nmf(k), v: m[k] }; }).sort(function (a, b) { return b.v - a.v; }).slice(0, n || 8); }
+var TODAY = function () { return new Date().toISOString().slice(0, 10); };
+AN.opportunities = async function () {
+  var O = S('opportunities'), t = TODAY(), won = O.filter(function (o) { return o.stageId === 'won'; }), lost = O.filter(function (o) { return o.stageId === 'lost'; });
+  var open = O.filter(function (o) { return ['won', 'lost', 'on_hold'].indexOf(o.stageId) < 0; }), v = function (o) { return +o.value || 0; };
+  var pipe = open.reduce(function (s, o) { return s + v(o); }, 0), wtd = open.reduce(function (s, o) { return s + v(o) * (+o.probability || 0) / 100; }, 0);
+  var stalled = open.filter(function (o) { return (days(o.lastActivityAt || o.updatedAt) || 0) > 30; }), noNext = open.filter(function (o) { return !o.nextStepDate; }), lateNext = open.filter(function (o) { return o.nextStepDate && o.nextStepDate < t; }), lateClose = open.filter(function (o) { return o.closeDate && o.closeDate < t; });
+  var st = await grp(O, 'stageId'), ser = await FXE.run('series', { rows: pj(open, ['closeDate', 'value']), date: 'closeDate', f: 'value', bucket: 'month' }, open.length), fc = ser.length > 3 ? await FXE.run('forecast', { v: ser.map(function (s) { return s.v; }), h: 3 }) : null;
+  var conc = topL(sumBy(open, function (o) { return o.accountId; }, v), function (k) { return nm('accounts', k); }, 8), top1 = conc[0] ? P(conc[0].v, pipe) : 0;
+  var lr = await grp(lost.filter(function (o) { return o.lossReason; }), 'lossReason', 8), terr = sumBy(open, function (o) { return o.territory || '—'; }, v);
+  var wr = P(won.length, won.length + lost.length), avg = won.length ? won.reduce(function (s, o) { return s + v(o); }, 0) / won.length : 0;
+  return {
+    kpis: [kpi(L('Open pipeline', 'خط الأنابيب المفتوح'), N(pipe / 1e6, 2) + 'M', N(open.length) + L(' deals', ' فرصة')), kpi(L('Weighted', 'مرجّح'), N(wtd / 1e6, 2) + 'M', P(wtd, pipe) + '%'), kpi(L('Win rate', 'نسبة الفوز'), wr + '%', won.length + '/' + (won.length + lost.length), tone(wr, 20, 35, true)), kpi(L('Avg won deal', 'متوسط الصفقة'), N(avg / 1e3) + 'K'), kpi(L('Stalled >30d', 'راكدة >30ي'), N(stalled.length), '', stalled.length ? 'warn' : 'ok'), kpi(L('No next step', 'بدون خطوة تالية'), N(noNext.length), '', noNext.length ? 'warn' : 'ok')],
+    ins: ins([lateClose.length && { t: 'danger', x: L(lateClose.length + ' open deals are past their close date (' + N(lateClose.reduce(function (s, o) { return s + v(o); }, 0) / 1e6, 2) + 'M).', lateClose.length + ' فرصة تجاوزت تاريخ الإغلاق (' + N(lateClose.reduce(function (s, o) { return s + v(o); }, 0) / 1e6, 2) + 'M).') }, lateNext.length && { t: 'warn', x: L(lateNext.length + ' deals have an overdue next step.', lateNext.length + ' فرصة خطوتها التالية متأخرة.') }, top1 >= 30 && { t: 'warn', x: L('Concentration risk: ' + conc[0].k + ' = ' + top1 + '% of open pipeline.', 'مخاطر تركّز: ' + conc[0].k + ' = ' + top1 + '% من الخط.') }, stalled.length && { t: 'warn', x: L(stalled.length + ' deals with no activity for 30+ days.', stalled.length + ' فرصة بلا نشاط 30+ يوماً.') }, won.length + lost.length >= 5 && { t: wr < 20 ? 'danger' : 'info', x: L('Win rate is ' + wr + '% of decided deals.', 'نسبة الفوز ' + wr + '% من المحسوم.') }]),
+    blocks: [bars(L('Deals by stage', 'الفرص حسب المرحلة'), bg(st, function (k) { return k === 'won' ? 'ok' : k === 'lost' ? 'danger' : ''; })), bars(L('Top accounts by open value', 'أعلى الحسابات قيمة'), conc.map(function (c) { return { k: c.k, v: c.v, t: N(c.v / 1e6, 2) + 'M' }; })), bars(L('Open value by territory', 'القيمة حسب المنطقة'), Object.keys(terr).map(function (k) { return { k: k, v: terr[k], t: N(terr[k] / 1e6, 2) + 'M' }; })), bars(L('Loss reasons', 'أسباب الخسارة'), bg(lr)), trend(L('Expected close value / month', 'قيمة الإغلاق المتوقعة / شهر'), ser, fc), table(L('Past close date', 'تجاوزت تاريخ الإغلاق'), [L('Deal', 'الفرصة'), L('Stage', 'المرحلة'), L('Value', 'القيمة'), L('Close', 'الإغلاق')], lateClose.sort(function (a, b) { return v(b) - v(a); }).map(function (o) { return [clean(o.title), o.stageId, N(v(o)), o.closeDate]; }), 'opps-late.csv')]
+  };
+};
+AN.tenders = async function () {
+  var T = S('tenders'), t = TODAY(), live = T.filter(function (x) { return ['won', 'lost', 'withdrawn', 'debriefed', 'nogo'].indexOf(x.status) < 0; }), won = T.filter(function (x) { return x.status === 'won'; }).length, lost = T.filter(function (x) { return x.status === 'lost' || x.status === 'debriefed'; }).length;
+  var soon = live.filter(function (x) { return x.deadline && x.deadline >= t && x.deadline <= new Date(Date.now() + 14 * DAY).toISOString().slice(0, 10); }), late = live.filter(function (x) { return x.deadline && x.deadline < t && x.status !== 'submitted'; }), ck = 0, ckd = 0, cl = 0;
+  live.forEach(function (x) { (x.checklist || []).forEach(function (c) { ck++; if (c.done) ckd++; }); (x.clarifications || []).forEach(function (c) { if (!c.answeredAt && !c.answer && c.status !== 'closed') cl++; }); });
+  var st = await grp(T, 'status'), ser = await FXE.run('series', { rows: pj(T, ['createdAt']), date: 'createdAt', bucket: 'month' }), fc = ser.length > 3 ? await FXE.run('forecast', { v: ser.map(function (s) { return s.v; }), h: 3 }) : null;
+  var wr = P(won, won + lost);
+  return {
+    kpis: [kpi(L('Tenders', 'المناقصات'), N(T.length), N(live.length) + L(' live', ' نشطة')), kpi(L('Due in 14d', 'تستحق خلال 14ي'), N(soon.length), '', soon.length ? 'warn' : 'ok'), kpi(L('Overdue', 'متأخرة'), N(late.length), '', late.length ? 'danger' : 'ok'), kpi(L('Win rate', 'نسبة الفوز'), wr + '%', won + '/' + (won + lost)), kpi(L('Checklist', 'القائمة'), P(ckd, ck) + '%', ckd + '/' + ck, tone(P(ckd, ck), 40, 70, true)), kpi(L('Open clarifications', 'استفسارات مفتوحة'), N(cl), '', cl ? 'warn' : 'ok')],
+    ins: ins([late.length && { t: 'danger', x: L(late.length + ' tenders passed their deadline without submission.', late.length + ' مناقصة تجاوزت الموعد دون تقديم.') }, soon.length && { t: 'warn', x: L(soon.length + ' tenders due within 14 days; checklist ' + P(ckd, ck) + '% done.', soon.length + ' مناقصة خلال 14 يوماً؛ القائمة ' + P(ckd, ck) + '% مكتملة.') }, cl && { t: 'warn', x: L(cl + ' clarification questions still unanswered.', cl + ' استفسار بلا رد.') }]),
+    blocks: [bars(L('By status', 'حسب الحالة'), bg(st, function (k) { return k === 'won' ? 'ok' : k === 'lost' || k === 'nogo' ? 'danger' : ''; })), trend(L('Tenders identified / month', 'المناقصات / شهر'), ser, fc), table(L('Upcoming & overdue deadlines', 'المواعيد القادمة والمتأخرة'), [L('Tender', 'المناقصة'), L('Ref', 'المرجع'), L('Status', 'الحالة'), L('Deadline', 'الموعد'), L('Days', 'أيام')], live.filter(function (x) { return x.deadline; }).sort(function (a, b) { return a.deadline < b.deadline ? -1 : 1; }).map(function (x) { return [clean(x.title), x.refCode, x.status, x.deadline, N(Math.round((Date.parse(x.deadline) - Date.now()) / DAY))]; }), 'tender-deadlines.csv')]
+  };
+};
+AN.quotes = async function () {
+  var Q = S('quotes'), rv = function (q) { var r = q.revisions || []; return r[r.length - 1] || {}; }, tot = function (r) { return +(r.total != null ? r.total : r.grandTotal != null ? r.grandTotal : r.netTotal != null ? r.netTotal : r.subtotal) || 0; }, mg = function (r) { var m = r.marginPct != null ? r.marginPct : r.margin; return m == null || isNaN(+m) ? null : +m; };
+  var rows = Q.map(function (q) { var r = rv(q); return { q: q, r: r, tot: tot(r), mg: mg(r), st: r.status || q.status || 'draft', n: (q.revisions || []).length }; });
+  var val = rows.reduce(function (s, x) { return s + x.tot; }, 0), mgs = rows.filter(function (x) { return x.mg != null; }), avgM = mgs.length ? mgs.reduce(function (s, x) { return s + x.mg; }, 0) / mgs.length : null, low = mgs.filter(function (x) { return x.mg < 10; });
+  var rev = rows.filter(function (x) { return x.n >= 4; }), old = rows.filter(function (x) { return /draft|sent|pending/i.test(x.st) && (days(x.q.updatedAt) || 0) > 30; });
+  var st = await FXE.run('group', { rows: rows.map(function (x) { return { st: x.st }; }), by: 'st' }), acc = topL(sumBy(rows, function (x) { return x.q.accountId; }, function (x) { return x.tot; }), function (k) { return nm('accounts', k); }, 8);
+  return {
+    kpis: [kpi(L('Quotes', 'عروض الأسعار'), N(Q.length)), kpi(L('Total value', 'إجمالي القيمة'), N(val / 1e6, 2) + 'M'), kpi(L('Avg margin', 'متوسط الهامش'), avgM == null ? '—' : N(avgM, 1) + '%', mgs.length + L(' with margin', ' بها هامش')), kpi(L('Low margin <10%', 'هامش منخفض <10%'), N(low.length), '', low.length ? 'danger' : 'ok'), kpi(L('Heavily revised (4+)', 'مراجعات كثيرة (4+)'), N(rev.length), '', rev.length ? 'warn' : 'ok'), kpi(L('Aging >30d', 'راكدة >30ي'), N(old.length), '', old.length ? 'warn' : 'ok')],
+    ins: ins([low.length && { t: 'danger', x: L(low.length + ' quotes have margin below 10%.', low.length + ' عرض بهامش أقل من 10%.') }, rev.length && { t: 'warn', x: L(rev.length + ' quotes revised 4+ times — pricing friction.', rev.length + ' عرض عُدّل 4+ مرات — احتكاك في التسعير.') }, old.length && { t: 'warn', x: L(old.length + ' unanswered quotes older than 30 days — follow up.', old.length + ' عرض بلا رد أقدم من 30 يوماً — تابعها.') }]),
+    blocks: [bars(L('By status', 'حسب الحالة'), bg(st)), bars(L('Top accounts by quoted value', 'أعلى الحسابات'), acc.map(function (c) { return { k: c.k, v: c.v, t: N(c.v / 1e6, 2) + 'M' }; })), table(L('Low-margin quotes', 'عروض بهامش منخفض'), [L('Quote', 'العرض'), L('Margin %', 'الهامش %'), L('Total', 'الإجمالي'), L('Revisions', 'المراجعات')], low.sort(function (a, b) { return a.mg - b.mg; }).map(function (x) { return [clean(x.q.title), N(x.mg, 1), N(x.tot), x.n]; }), 'low-margin.csv')]
+  };
+};
+AN.accounts = async function () {
+  var A = S('accounts'), has = {}, pv = {}; ['contacts', 'buildings', 'opportunities'].forEach(function (c) { has[c] = new Set(S(c).map(function (r) { return r.accountId; })); });
+  S('opportunities').forEach(function (o) { if (['won', 'lost', 'on_hold'].indexOf(o.stageId) < 0) pv[o.accountId] = (pv[o.accountId] || 0) + (+o.value || 0); });
+  var nc = A.filter(function (a) { return !has.contacts.has(a.id); }), nb = A.filter(function (a) { return !has.buildings.has(a.id); }), no = A.filter(function (a) { return !has.opportunities.has(a.id); }), risk = A.filter(function (a) { return a.relationshipStatus === 'at_risk'; });
+  var dp = await FXE.run('dupes', { rows: pj(A, ['id', 'name']), keys: ['name'] }, A.length);
+  return {
+    kpis: [kpi(L('Accounts', 'الحسابات'), N(A.length)), kpi(L('At risk', 'في خطر'), N(risk.length), '', risk.length ? 'danger' : 'ok'), kpi(L('No contacts', 'بدون جهات اتصال'), N(nc.length), '', nc.length ? 'warn' : 'ok'), kpi(L('No buildings', 'بدون مبانٍ'), N(nb.length), '', nb.length ? 'warn' : 'ok'), kpi(L('No opportunities', 'بدون فرص'), N(no.length), '', no.length ? 'warn' : 'ok'), kpi(L('Duplicate names', 'أسماء مكررة'), N(dp.total), '', dp.total ? 'danger' : 'ok')],
+    ins: ins([dp.total && { t: 'danger', x: L(dp.total + ' duplicate account groups — merge candidates.', dp.total + ' مجموعة حسابات مكررة — مرشحة للدمج.') }, risk.length && { t: 'warn', x: L(risk.length + ' accounts flagged at risk' + (risk.some(function (a) { return pv[a.id]; }) ? ' with open pipeline.' : '.'), risk.length + ' حساب في خطر' + (risk.some(function (a) { return pv[a.id]; }) ? ' وله فرص مفتوحة.' : '.')) }, nc.length && { t: 'warn', x: L(nc.length + ' accounts have no contact person.', nc.length + ' حساب بلا جهة اتصال.') }, no.length && { t: 'info', x: L(no.length + ' accounts have no opportunity — whitespace.', no.length + ' حساب بلا فرص — مجال نمو.') }]),
+    blocks: [bars(L('By segment', 'حسب القطاع'), bg(await grp(A, 'segment'))), bars(L('By territory', 'حسب المنطقة'), bg(await grp(A, 'territory'))), bars(L('By relationship', 'حسب العلاقة'), bg(await grp(A, 'relationshipStatus'), function (k) { return k === 'at_risk' ? 'danger' : ''; })), bars(L('Top open pipeline', 'أعلى خط مفتوح'), topL(pv, function (k) { return nm('accounts', k); }, 8).map(function (c) { return { k: c.k, v: c.v, t: N(c.v / 1e6, 2) + 'M' }; })), table(L('Duplicate groups', 'مجموعات التكرار'), [L('Name key', 'المفتاح'), L('Count', 'العدد'), 'IDs'], dp.groups.map(function (g) { return [g.k, g.n, g.ids.join(', ')]; }), 'dup-accounts.csv')]
+  };
+};
+AN.contacts = async function () {
+  var C = S('contacts'), t = Date.now(), stale = C.filter(function (c) { return (days(c.lastContactAt) || 999) > 90; }), byA = {}; C.forEach(function (c) { (byA[c.accountId] = byA[c.accountId] || []).push(c); });
+  var accs = S('accounts'), nodm = accs.filter(function (a) { return byA[a.id] && !byA[a.id].some(function (c) { return c.stakeholderRole === 'decision_maker'; }); }), nochamp = accs.filter(function (a) { return byA[a.id] && !byA[a.id].some(function (c) { return c.stance === 'champion'; }); }), noMail = C.filter(function (c) { return !c.email; }), noPh = C.filter(function (c) { return !c.phone; });
+  var dp = await FXE.run('dupes', { rows: pj(C, ['id', 'email']), keys: ['email'] }, C.length), blockers = C.filter(function (c) { return c.stance === 'blocker' || c.stance === 'opposed'; });
+  return {
+    kpis: [kpi(L('Contacts', 'جهات الاتصال'), N(C.length)), kpi(L('Not contacted 90d+', 'بلا تواصل 90ي+'), N(stale.length), P(stale.length, C.length) + '%', stale.length ? 'warn' : 'ok'), kpi(L('Accounts w/o decision maker', 'حسابات بلا صانع قرار'), N(nodm.length), '', nodm.length ? 'danger' : 'ok'), kpi(L('Accounts w/o champion', 'حسابات بلا داعم'), N(nochamp.length), '', nochamp.length ? 'warn' : 'ok'), kpi(L('Missing email', 'بدون بريد'), N(noMail.length), '', noMail.length ? 'warn' : 'ok'), kpi(L('Duplicate emails', 'بريد مكرر'), N(dp.total), '', dp.total ? 'danger' : 'ok')],
+    ins: ins([nodm.length && { t: 'danger', x: L(nodm.length + ' accounts have no mapped decision maker.', nodm.length + ' حساب بدون صانع قرار محدد.') }, nochamp.length && { t: 'warn', x: L(nochamp.length + ' accounts have no champion.', nochamp.length + ' حساب بدون داعم (champion).') }, blockers.length && { t: 'warn', x: L(blockers.length + ' contacts are blockers/opposed.', blockers.length + ' جهة اتصال معارضة/معطّلة.') }, stale.length && { t: 'info', x: L(stale.length + ' contacts untouched for 90+ days.', stale.length + ' جهة بلا تواصل 90+ يوماً.') }]),
+    blocks: [bars(L('By stakeholder role', 'حسب الدور'), bg(await grp(C, 'stakeholderRole'))), bars(L('By stance', 'حسب الموقف'), bg(await grp(C, 'stance'), function (k) { return k === 'champion' ? 'ok' : k === 'blocker' || k === 'opposed' ? 'danger' : ''; })), bars(L('By influence', 'حسب التأثير'), bg(await grp(C, 'influence'))), table(L('Accounts without decision maker', 'حسابات بلا صانع قرار'), [L('Account', 'الحساب'), L('Contacts', 'الجهات')], nodm.map(function (a) { return [clean(a.name), byA[a.id].length]; }), 'no-decision-maker.csv'), table(L('Stale contacts', 'جهات راكدة'), [L('Name', 'الاسم'), L('Account', 'الحساب'), L('Last contact', 'آخر تواصل')], stale.map(function (c) { return [clean(c.name), nm('accounts', c.accountId), (c.lastContactAt || '').slice(0, 10)]; }), 'stale-contacts.csv')]
+  };
+};
+AN.buildings = async function () {
+  var B = S('buildings'), E = S('equipment'), yr = new Date().getFullYear(), eb = {}; E.forEach(function (e) { eb[e.buildingId] = (eb[e.buildingId] || 0) + 1; });
+  var noE = B.filter(function (b) { return !eb[b.id]; }), ages = E.map(function (e) { return e.installYear ? yr - +e.installYear : null; }).filter(function (x) { return x != null; }), q = ages.length ? await FXE.run('quant', { v: ages, ps: [.5, .9] }) : null, old = ages.filter(function (a) { return a >= 20; }).length;
+  var noSN = E.filter(function (e) { return !(e.serialPlaceholder || e.serial); }), dp = await FXE.run('dupes', { rows: pj(E, ['id', 'serialPlaceholder']), keys: ['serialPlaceholder'] }, E.length), hist = ages.length ? await FXE.run('hist', { v: ages, bins: 8 }) : null;
+  var big = Object.keys(eb).map(function (k) { return { k: nm('buildings', k), v: eb[k] }; }).sort(function (a, b) { return b.v - a.v; }).slice(0, 8);
+  return {
+    kpis: [kpi(L('Buildings', 'المباني'), N(B.length)), kpi(L('Units', 'الوحدات'), N(E.length), N(B.length ? E.length / B.length : 0) + L(' / bldg', ' / مبنى')), kpi(L('Median age', 'العمر الوسيط'), q ? N(q[.5]) + 'y' : '—', q ? 'p90 ' + N(q[.9]) + 'y' : ''), kpi(L('Aged ≥20y', 'عمر ≥20 سنة'), N(old), P(old, ages.length) + '%', old ? 'warn' : 'ok'), kpi(L('Buildings w/o units', 'مبانٍ بلا وحدات'), N(noE.length), '', noE.length ? 'warn' : 'ok'), kpi(L('Duplicate serials', 'سيريال مكرر'), N(dp.total), '', dp.total ? 'danger' : 'ok')],
+    ins: ins([dp.total && { t: 'danger', x: L(dp.total + ' serial numbers appear on more than one unit.', dp.total + ' رقم تسلسلي مكرر على أكثر من وحدة.') }, old && { t: 'warn', x: L(old + ' units are 20+ years old — modernization candidates.', old + ' وحدة عمرها 20+ سنة — مرشحة للتحديث.') }, noE.length && { t: 'info', x: L(noE.length + ' buildings have no registered equipment.', noE.length + ' مبنى بلا معدات مسجّلة.') }, noSN.length && { t: 'warn', x: L(noSN.length + ' units lack a serial number.', noSN.length + ' وحدة بلا رقم تسلسلي.') }]),
+    blocks: [bars(L('By city', 'حسب المدينة'), bg(await grp(B, 'city', 10))), bars(L('By usage', 'حسب الاستخدام'), bg(await grp(B, 'usageType', 10))), bars(L('Equipment by type', 'المعدات حسب النوع'), bg(await grp(E, 'type', 10))), bars(L('Equipment age distribution', 'توزيع أعمار المعدات'), hist ? hist.c.map(function (c, i) { return { k: N(hist.lo + i * hist.st) + '-' + N(hist.lo + (i + 1) * hist.st) + 'y', v: c }; }) : []), bars(L('Buildings with most units', 'أكثر المباني وحدات'), big)]
+  };
+};
+
+AN.proposal = async function () {
+  var Q = S('quotes'), ap = S('approvals'), now = Date.now(), rows = Q.map(function (q) {
+    var r = (q.revisions || []).slice(-1)[0] || {}, items = r.items || r.lines || [], tot = +(r.total != null ? r.total : r.grandTotal != null ? r.grandTotal : r.netTotal) || 0, why = [];
+    if (!items.length) why.push(L('no line items', 'بدون بنود')); if (!tot) why.push(L('zero total', 'إجمالي صفر')); if (!q.accountId || !FH.store.get('accounts', q.accountId)) why.push(L('no account', 'بدون حساب'));
+    var pend = ap.some(function (a) { return a.quoteId === q.id && /pending|requested/i.test(a.status || ''); }); if (pend) why.push(L('approval pending', 'اعتماد معلّق'));
+    var m = r.marginPct != null ? +r.marginPct : null; if (m != null && m < 10) why.push(L('margin <10%', 'هامش <10%'));
+    var vu = r.validUntil || r.validTo || q.validUntil; if (vu && Date.parse(vu) < now) why.push(L('expired', 'منتهي'));
+    return { q: q, tot: tot, why: why, rev: (q.revisions || []).length };
+  }), ready = rows.filter(function (x) { return !x.why.length; }), blocked = rows.filter(function (x) { return x.why.length; }), rs = {};
+  blocked.forEach(function (x) { x.why.forEach(function (w) { rs[w] = (rs[w] || 0) + 1; }); });
+  return {
+    kpis: [kpi(L('Quotes', 'عروض الأسعار'), N(Q.length)), kpi(L('Ready to present', 'جاهزة للعرض'), N(ready.length), P(ready.length, Q.length) + '%', ready.length ? 'ok' : 'warn'), kpi(L('Blocked', 'متعطّلة'), N(blocked.length), '', blocked.length ? 'warn' : 'ok'), kpi(L('Ready value', 'قيمة الجاهز'), N(ready.reduce(function (s, x) { return s + x.tot; }, 0) / 1e6, 2) + 'M')],
+    ins: ins([blocked.length && { t: 'warn', x: L(blocked.length + ' quotes cannot be turned into a proposal yet — see reasons below.', blocked.length + ' عرض لا يصلح تحويله لمقترح بعد — الأسباب أدناه.') }, ready.length && { t: 'ok', x: L(ready.length + ' quotes are ready to present.', ready.length + ' عرض جاهز للتقديم.') }]),
+    blocks: [bars(L('Blocking reasons', 'أسباب التعطّل'), Object.keys(rs).map(function (k) { return { k: k, v: rs[k], tone: 'warn' }; }).sort(function (a, b) { return b.v - a.v; })), table(L('Ready quotes (by value)', 'العروض الجاهزة (بالقيمة)'), [L('Quote', 'العرض'), L('Account', 'الحساب'), L('Total', 'الإجمالي'), L('Revisions', 'المراجعات')], ready.sort(function (a, b) { return b.tot - a.tot; }).map(function (x) { return [clean(x.q.title), nm('accounts', x.q.accountId), N(x.tot), x.rev]; }), 'ready-quotes.csv'), table(L('Blocked quotes', 'العروض المتعطّلة'), [L('Quote', 'العرض'), L('Account', 'الحساب'), L('Reasons', 'الأسباب')], blocked.map(function (x) { return [clean(x.q.title), nm('accounts', x.q.accountId), x.why.join('; ')]; }), 'blocked-quotes.csv')]
+  };
+};
+AN.dev = async function () {
+  return { kpis: [], ins: '', blocks: ['<section class="fxe-b fxe-w"><h4>' + L('Engine stress & benchmark', 'اختبار الضغط وقياس الأداء') + '</h4><div class="fxe-form"><label>' + L('Synthetic rows (accounts)', 'صفوف تجريبية (حسابات)') + '<select id="fxb-n"><option>10000</option><option selected>100000</option><option>500000</option></select></label><button type="button" class="btn btn-primary" id="fxb-run">' + L('Run benchmark', 'تشغيل القياس') + '</button><button type="button" class="btn" id="fxb-clr">' + L('Remove synthetic rows', 'حذف الصفوف التجريبية') + '</button></div><div id="fxb-out"></div></section>'] };
+};
+function benchWire(root) {
+  var r = $('#fxb-run', root); if (!r) return;
+  $('#fxb-clr', root).addEventListener('click', function () { var n = FH.store.bulkRemove('accounts', function (x) { return x.fxBench; }); $('#fxb-out', root).innerHTML = '<p class="fxe-empty">' + N(n) + L(' rows removed', ' صف تمت إزالته') + '</p>'; });
+  r.addEventListener('click', async function () {
+    var n = +$('#fxb-n', root).value, out = $('#fxb-out', root), rows = [], t, res = [], seg = ['Commercial Towers', 'Hospitality', 'Residential', 'Healthcare', 'Government'], now = new Date().toISOString();
+    for (var i = 0; i < n; i++) rows.push({ id: 'fxb' + i, name: 'Bench Co ' + i + ' Ltd', segment: seg[i % 5], territory: ['Central', 'West', 'East'][i % 3], relationshipStatus: 'active', createdAt: now, updatedAt: now, archived: false, isSample: true, fxBench: 1 });
+    var inst = FH.api._instant; FH.api._instant = true;
+    t = performance.now(); FH.store.bulkInsert('accounts', rows, { silent: true }); res.push([L('Insert', 'إدخال'), Math.round(performance.now() - t)]);
+    t = performance.now(); await FH.api.list('accounts', { q: 'bench co 777', sort: { key: 'name', dir: 'asc' }, page: 1, pageSize: 50 }); res.push([L('Search + sort (cold)', 'بحث وفرز (أول مرة)'), Math.round(performance.now() - t)]);
+    t = performance.now(); await FH.api.list('accounts', { q: 'bench co 99', sort: { key: 'name', dir: 'desc' }, page: 1, pageSize: 50 }); res.push([L('Search + sort (warm)', 'بحث وفرز (دافئ)'), Math.round(performance.now() - t)]);
+    t = performance.now(); await FXE.run('group', { rows: pj(rows, ['segment']), by: 'segment' }, n); res.push([L('Group-by (worker)', 'تجميع (Worker)'), Math.round(performance.now() - t)]);
+    t = performance.now(); await FXE.run('dupes', { rows: pj(rows, ['id', 'name']), keys: ['name'] }, n); res.push([L('Duplicate scan', 'فحص التكرار'), Math.round(performance.now() - t)]);
+    t = performance.now(); try { JSON.stringify(FH.store.state.accounts); } catch (e) { } res.push([L('Serialize (save cost)', 'تسلسل (تكلفة الحفظ)'), Math.round(performance.now() - t)]);
+    FH.api._instant = inst; out.innerHTML = table(L('Results (ms)', 'النتائج (مللي ثانية)'), [L('Operation', 'العملية'), 'ms'], res, 'fxe-bench.csv') + '<small class="fxe-more">' + N(n) + L(' rows. Use "Remove synthetic rows" to clean up.', ' صف. استخدم "حذف الصفوف التجريبية" للتنظيف.') + '</small>';
+  });
+}
+/* ================= panel mount ================= */
+var dirty = {}, openSec = {}, obs = null, curSec = null, cache = {};
+function render(sec, host) {
+  var t0 = performance.now(), body = $('.fxe-body', host); body.innerHTML = '<p class="fxe-empty">' + L('Analyzing…', 'جارٍ التحليل…') + '</p>';
+  var tok = host._tok = (host._tok || 0) + 1;
+  AN[sec]().then(function (m) {
+    if (host._tok !== tok || !host.isConnected) return;
+    body.innerHTML = '<div class="fxe-kp">' + m.kpis.join('') + '</div>' + m.ins + '<div class="fxe-grid">' + m.blocks.join('') + '</div><small class="fxe-foot">' + L('Computed in ', 'تم الحساب خلال ') + Math.round(performance.now() - t0) + ' ms · ' + new Date().toLocaleTimeString() + '</small>';
+    pivotWire(body); if (sec === 'import') impWire(body); if (sec === 'dev') benchWire(body); dirty[sec] = false;
+  }).catch(function (e) { body.innerHTML = '<p class="fxe-empty">' + esc(e.message || e) + '</p>'; console.error('FXE', sec, e); });
+}
+function ensure(main, sec) {
+  if (main.querySelector('#fxe-panel')) return;
+  var d = document.createElement('details'); d.id = 'fxe-panel'; d.className = 'card fxe'; d.dir = isAr() ? 'rtl' : 'ltr';
+  d.innerHTML = '<summary><span>' + L('Deep Analysis', 'التحليل العميق') + '</span><small>' + L('insights · forecasts · data-quality · exports', 'نتائج · توقعات · جودة بيانات · تصدير') + '</small></summary><div class="fxe-body"></div>';
+  main.appendChild(d); d.open = !!openSec[sec];
+  d.addEventListener('toggle', function () { openSec[sec] = d.open; if (d.open && (dirty[sec] !== false || !$('.fxe-kp', d))) render(sec, d); });
+  }
+function mount(sec) {
+  var orig = FH.pages && FH.pages[sec]; if (!orig || orig._fxe) return;
+  var w = function (main, ctx) {
+    var r = orig.apply(this, arguments); curSec = sec; if (obs) obs.disconnect();
+    var tm; obs = new MutationObserver(function () { clearTimeout(tm); tm = setTimeout(function () { if (curSec === sec && main.isConnected && ((FH.router.current().segs || [])[0] || 'home') === sec) ensure(main, sec); }, 150); });
+    obs.observe(main, { childList: true }); setTimeout(function () { if (((FH.router.current().segs || [])[0] || 'home') === sec) ensure(main, sec); }, 200); return r;
+  }; w._fxe = 1; FH.pages[sec] = w;
+}
+document.addEventListener('click', function (e) { var b = e.target.closest('[data-fxe-dl]'); if (!b) return; var x = DL[b.getAttribute('data-fxe-dl')]; if (x) csvDl(x.n, x.h, x.r); });
+
+/* ================= bulk import engine ================= */
+var SKIP = { id: 1, createdAt: 1, updatedAt: 1, archived: 1, isSample: 1, importBatchId: 1 };
+function ar2en(s) { return String(s).replace(/[٠-٩]/g, function (d) { return d.charCodeAt(0) - 0x660; }).replace(/[۰-۹]/g, function (d) { return d.charCodeAt(0) - 0x6F0; }); }
+function toNum(v) { v = ar2en(v).replace(/[\s,٬،]/g, '').replace(/٫/g, '.').replace(/^(SAR|USD|EGP|AED|\$|£|€)/i, '').replace(/%$/, ''); if (v === '' || !/^-?\d*\.?\d+(e[+-]?\d+)?$/i.test(v)) return NaN; return +v; }
+function toDate(v) { v = ar2en(v).trim(); var m; if (/^\d{4}-\d{2}-\d{2}/.test(v)) { return isNaN(Date.parse(v)) ? null : v.slice(0, 10); } if ((m = v.match(/^(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{2,4})$/))) { var y = +m[3]; if (y < 100) y += 2000; var d = +m[1], mo = +m[2]; if (mo > 12 && d <= 12) { var t = d; d = mo; mo = t; } if (mo < 1 || mo > 12 || d < 1 || d > 31) return null; return y + '-' + (mo < 10 ? '0' : '') + mo + '-' + (d < 10 ? '0' : '') + d; } return null; }
+function schemaOf(col) {
+  var rows = ALL(col).slice(0, 400), kinds = fieldKinds(rows), enums = {}, keys = Object.keys(kinds).filter(function (k) { return !SKIP[k]; });
+  keys.forEach(function (k) { if (kinds[k] === 'cat') { var s = new Set(); rows.forEach(function (r) { if (r[k] != null && r[k] !== '') s.add(String(r[k])); }); if (s.size <= 12 && rows.length >= 20) enums[k] = s; } });
+  return { keys: keys, kinds: kinds, enums: enums };
+}
+var SYN = { name: ['name', 'اسم', 'الاسم', 'company', 'account', 'العميل', 'الشركة', 'title', 'عنوان'], email: ['email', 'e-mail', 'mail', 'بريد', 'البريد'], phone: ['phone', 'mobile', 'tel', 'جوال', 'هاتف', 'موبايل', 'تليفون'], city: ['city', 'مدينة', 'المدينة'], value: ['value', 'amount', 'قيمة', 'القيمة', 'المبلغ', 'total'], closeDate: ['close', 'closedate', 'تاريخ الإغلاق'], serialPlaceholder: ['serial', 'sn', 'serialno', 'رقم تسلسلي', 'السيريال'], installYear: ['year', 'install', 'سنة', 'سنة التركيب'] };
+function autoMap(header, sch) {
+  var used = {}, map = header.map(function (h) {
+    var n = C0.norm(h).replace(/ /g, ''), best = null, sc = 0;
+    sch.keys.forEach(function (k) { var kn = C0.norm(k).replace(/ /g, ''), s = 0; if (n === kn) s = 100; else if (n && (kn.indexOf(n) > -1 || n.indexOf(kn) > -1)) s = 60 + Math.min(n.length, kn.length); (SYN[k] || []).forEach(function (y) { var yn = C0.norm(y).replace(/ /g, ''); if (yn && (n === yn || n.indexOf(yn) > -1)) s = Math.max(s, 80); }); if (s > sc && !used[k]) { sc = s; best = k; } });
+    if (best && sc >= 60) { used[best] = 1; return best; } return '';
+  }); return map;
+}
+var C0 = inline;
+function dedupeKeys(sch, map) { var pref = ['email', 'serialPlaceholder', 'serial', 'woNo', 'name', 'title', 'partNo']; return pref.filter(function (k) { return map.indexOf(k) > -1; }).slice(0, 1); }
+function h53(s) { var h1 = 0xdeadbeef, h2 = 0x41c6ce57; for (var i = 0, c; i < s.length; i++) { c = s.charCodeAt(i); h1 = Math.imul(h1 ^ c, 2654435761); h2 = Math.imul(h2 ^ c, 1597334677); } h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909); h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909); return 4294967296 * (2097151 & h2) + (h1 >>> 0); }
+/* Process one row → {obj, errs[]} per mapping/schema */
+function conv(row, map, sch, req) {
+  var o = {}, errs = [];
+  for (var i = 0; i < map.length; i++) {
+    var k = map[i]; if (!k) continue; var v = row[i]; if (v == null) continue; v = String(v).trim(); if (v === '') continue; var kind = sch.kinds[k];
+    if (kind === 'num') { var n = toNum(v); if (isNaN(n)) errs.push(k + ': "' + v.slice(0, 24) + '" not a number'); else o[k] = n; }
+    else if (kind === 'date') { var d = toDate(v); if (!d) errs.push(k + ': "' + v.slice(0, 24) + '" not a date'); else o[k] = d; }
+    else if (/email/i.test(k)) { if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) errs.push(k + ': invalid email'); else o[k] = v.toLowerCase(); }
+    else if (/phone|mobile/i.test(k)) { o[k] = ar2en(v).replace(/[^\d+]/g, ''); }
+    else if (sch.enums[k]) { var m = null; sch.enums[k].forEach(function (e) { if (e.toLowerCase() === v.toLowerCase()) m = e; }); if (m == null) errs.push(k + ': "' + v.slice(0, 24) + '" not in ' + Array.from(sch.enums[k]).join('/')); else o[k] = m; }
+    else o[k] = v;
+  }
+  req.forEach(function (k) { if (o[k] == null || o[k] === '') errs.push(k + ': required'); });
+  return { o: o, errs: errs };
+}
+var IMP = { st: null };
+function impUI() {
+  var cols = FH.store.COLLECTIONS.filter(function (c) { return ['audit', 'notifications', 'users', 'savedViews', 'importBatches', 'settings'].indexOf(c) < 0; });
+  return '<section class="fxe-b fxe-w"><h4>' + L('Bulk Import Engine (streaming, million-row ready)', 'محرك الاستيراد الضخم (بث متدفق، يتحمل ملايين الصفوف)') + '</h4><div class="fxe-form">' +
+    '<label>' + L('Target', 'الهدف') + '<select id="fxi-c">' + cols.map(function (c) { return '<option>' + c + '</option>'; }).join('') + '</select></label>' +
+    '<label>' + L('CSV / TSV file', 'ملف CSV / TSV') + '<input type="file" id="fxi-f" accept=".csv,.tsv,.txt,text/csv"></label>' +
+    '<label>' + L('Duplicates', 'التكرار') + '<select id="fxi-d"><option value="skip">' + L('Skip', 'تخطي') + '</option><option value="all">' + L('Import anyway', 'استيراد رغم ذلك') + '</option></select></label></div>' +
+    '<div id="fxi-map"></div><div id="fxi-out"></div></section>';
+}
+function impWire(root) {
+  var f = $('#fxi-f', root); if (!f) return; var st = IMP.st = {};
+  function reset() { $('#fxi-map', root).innerHTML = ''; $('#fxi-out', root).innerHTML = ''; }
+  f.addEventListener('change', async function () {
+    reset(); var file = f.files[0]; if (!file) return; st.file = file; st.col = $('#fxi-c', root).value;
+    if (!mkWorker()) { $('#fxi-out', root).innerHTML = '<p class="fxe-empty">' + L('Web Workers unavailable.', 'الـWeb Workers غير متاحة.') + '</p>'; return; }
+    var head = await new Promise(function (res, rej) { var id = ++seq; pend[id] = { res: res, rej: rej }; worker.postMessage({ id: id, op: 'csvhead', file: file, limit: 300 }); });
+    st.header = head.header || []; st.delim = head.delim; st.sch = schemaOf(st.col); st.map = autoMap(st.header, st.sch);
+    var opts = function (sel) { return '<option value="">' + L('— ignore —', '— تجاهل —') + '</option>' + st.sch.keys.map(function (k) { return '<option' + (k === sel ? ' selected' : '') + '>' + esc(k) + '</option>'; }).join(''); };
+    $('#fxi-map', root).innerHTML = '<p><b>' + esc(file.name) + '</b> · ' + N(file.size / 1048576, 2) + ' MB · ' + L('delimiter ', 'الفاصل ') + '<code>' + esc(head.delim === '\t' ? 'TAB' : head.delim) + '</code></p><div class="fxe-tw"><table class="fxe-t"><thead><tr><th>' + L('File column', 'عمود الملف') + '</th><th>' + L('Maps to', 'يقابل') + '</th><th>' + L('Sample', 'مثال') + '</th></tr></thead><tbody>' +
+      st.header.map(function (h, i) { return '<tr><td>' + esc(h) + '</td><td><select data-fxi-m="' + i + '">' + opts(st.map[i]) + '</select></td><td>' + esc((head.rows[0] || [])[i] || '') + '</td></tr>'; }).join('') + '</tbody></table></div>' +
+      '<label class="fxe-chk"><input type="checkbox" id="fxi-req" checked> ' + L('Require the primary key field (name / title / email / serial)', 'إلزام حقل المفتاح (الاسم / العنوان / البريد / السيريال)') + '</label>' +
+      '<div class="fxe-act"><button type="button" class="btn" id="fxi-dry">' + L('Dry run (validate all rows)', 'تجربة (فحص كل الصفوف)') + '</button> <button type="button" class="btn btn-primary" id="fxi-go" disabled>' + L('Import', 'استيراد') + '</button></div>';
+    root.querySelectorAll('[data-fxi-m]').forEach(function (s) { s.addEventListener('change', function () { st.map[+s.getAttribute('data-fxi-m')] = s.value; $('#fxi-go', root).disabled = true; }); });
+    $('#fxi-dry', root).addEventListener('click', function () { pass(false); }); $('#fxi-go', root).addEventListener('click', function () { pass(true); });
+  });
+  $('#fxi-c', root).addEventListener('change', function () { f.value = ''; reset(); });
+  function pass(commit) {
+    var out = $('#fxi-out', root), map = st.map.slice(), sch = st.sch, col = st.col, dk = dedupeKeys(sch, map), dkIdx = map.indexOf(dk[0]), req = $('#fxi-req', root).checked && dk.length ? dk : [], skipDup = $('#fxi-d', root).value === 'skip';
+    if (!map.some(Boolean)) { out.innerHTML = '<p class="fxe-empty">' + L('Map at least one column.', 'اربط عموداً واحداً على الأقل.') + '</p>'; return; }
+    var seen = new Set(), exist = new Set(); if (dk.length) ALL(col).forEach(function (r) { var v = r[dk[0]]; if (v != null && v !== '') exist.add(h53(C0.norm(v))); });
+    var s = { rows: 0, ok: 0, bad: 0, dupF: 0, dupE: 0, issues: [], batch: [], per: {} }, batchId = FH.uid('imp'), t0 = performance.now(), pre = col.slice(0, 3), nowIso = new Date().toISOString(), flushQ = Promise.resolve();
+    out.innerHTML = '<div class="fxe-prog"><i id="fxi-pb" style="width:0"></i></div><small id="fxi-pt"></small>';
+    $('#fxi-dry', root).disabled = $('#fxi-go', root).disabled = true;
+    var id = ++seq;
+    function commitChunk(chunk) { flushQ = flushQ.then(function () { FH.store.bulkInsert(col, chunk, { silent: true }); return new Promise(function (r) { setTimeout(r, 0); }); }); }
+    pend[id] = {
+      on: function (d) { $('#fxi-pb', root).style.width = (d.bytes / d.total * 100).toFixed(1) + '%'; $('#fxi-pt', root).textContent = N(d.n) + L(' rows · ', ' صف · ') + N(d.bytes / 1048576, 1) + ' MB'; },
+      rows: function (d) {
+        for (var i = 0; i < d.rows.length; i++) {
+          var row = d.rows[i]; s.rows++;
+          var r = conv(row, map, sch, req), bad = r.errs.length;
+          if (!bad && dk.length) { var key = r.o[dk[0]]; if (key != null && key !== '') { var h = h53(C0.norm(key)); if (seen.has(h)) { s.dupF++; bad = -1; } else if (exist.has(h)) { s.dupE++; bad = -2; } seen.add(h); } }
+          if (r.errs.length) { s.bad++; r.errs.forEach(function (e) { var k = e.split(':')[0]; s.per[k] = (s.per[k] || 0) + 1; }); if (s.issues.length < 20000) s.issues.push([s.rows + 1, r.errs.join(' | ')]); }
+          else if (bad < 0 && skipDup) { if (s.issues.length < 20000) s.issues.push([s.rows + 1, bad === -1 ? 'duplicate in file' : 'already exists']); }
+          else { s.ok++; if (commit) { r.o.id = FH.uid(pre); r.o.importBatchId = batchId; r.o.createdAt = nowIso; r.o.updatedAt = nowIso; r.o.archived = false; s.batch.push(r.o); if (s.batch.length >= 4000) { commitChunk(s.batch); s.batch = []; } } }
+        }
+      },
+      res: function (fin) {
+        flushQ.then(function () {
+          if (commit) { if (s.batch.length) FH.store.bulkInsert(col, s.batch, { silent: true }); FH.store.bulkInsert(col, [], { audit: true, action: 'import.bulk', batchId: batchId, note: s.ok + ' rows from ' + st.file.name }); try { FH.store.insert('importBatches', { id: batchId, entity: col, fileName: st.file.name, rowCount: s.rows, imported: s.ok, skipped: s.dupF + s.dupE, invalid: s.bad, status: 'committed', engine: 'FXE' }, { skipAudit: true, skipUndo: true }); } catch (e) { } }
+          var ms = Math.round(performance.now() - t0), q = Math.round(P(s.ok, s.rows));
+          out.innerHTML = '<div class="fxe-kp">' + kpi(L('Rows read', 'الصفوف المقروءة'), N(s.rows), N(s.rows / (ms / 1000)) + L(' rows/s', ' صف/ث')) + kpi(commit ? L('Imported', 'تم استيراده') : L('Will import', 'سيتم استيراده'), N(s.ok), q + '%', q > 90 ? 'ok' : q > 60 ? 'warn' : 'danger') + kpi(L('Invalid', 'غير صالح'), N(s.bad), '', s.bad ? 'danger' : 'ok') + kpi(L('Duplicates', 'مكرر'), N(s.dupF + s.dupE), L('file ', 'ملف ') + N(s.dupF) + ' · ' + L('existing ', 'موجود ') + N(s.dupE), s.dupF + s.dupE ? 'warn' : 'ok') + kpi(L('Time', 'الزمن'), N(ms / 1000, 1) + 's') + '</div>' +
+            (Object.keys(s.per).length ? bars(L('Issues by field', 'المشاكل حسب الحقل'), Object.keys(s.per).map(function (k) { return { k: k, v: s.per[k], tone: 'danger' }; }).sort(function (a, b) { return b.v - a.v; })) : '') +
+            (s.issues.length ? '<button type="button" class="btn" id="fxi-err">' + L('Download issue report', 'تنزيل تقرير المشاكل') + ' (' + N(s.issues.length) + ')</button> ' : '') +
+            (commit ? '<button type="button" class="btn" id="fxi-undo">' + L('Undo this import', 'تراجع عن هذا الاستيراد') + '</button>' : '');
+          var eb = $('#fxi-err', root); if (eb) eb.addEventListener('click', function () { csvDl('import-issues.csv', ['row', 'issue'], s.issues); });
+          var ub = $('#fxi-undo', root); if (ub) ub.addEventListener('click', function () { var n = FH.store.bulkRemove(col, function (r) { return r.importBatchId === batchId; }, { audit: true }); try { FH.store.update('importBatches', batchId, { status: 'rolled_back' }, { skipAudit: true, skipUndo: true }); } catch (e) { } ub.disabled = true; FH.ui.toast(N(n) + L(' rows removed', ' صف تمت إزالته'), { tone: 'ok' }); });
+          $('#fxi-dry', root).disabled = false; $('#fxi-go', root).disabled = commit || !s.ok;
+          if (!commit) { st.ready = true; }
+        });
+      },
+      rej: function (e) { out.innerHTML = '<p class="fxe-empty">' + esc(e.message) + '</p>'; $('#fxi-dry', root).disabled = false; }
+    };
+    worker.postMessage({ id: id, op: 'csv', file: st.file, delim: st.delim });
+  }
+}
+AN.import = async function () {
+  var B = S('importBatches'), tot = B.reduce(function (s, b) { return s + (+b.imported || +b.rowCount || 0); }, 0);
+  return { kpis: [kpi(L('Import batches', 'دفعات الاستيراد'), N(B.length)), kpi(L('Rows imported (lifetime)', 'صفوف مستوردة'), N(tot))], ins: '', blocks: [impUI(), table(L('Batch history', 'سجل الدفعات'), [L('When', 'الوقت'), L('Target', 'الهدف'), L('File', 'الملف'), L('Imported', 'المستورد'), L('Status', 'الحالة')], B.slice(0, 200).map(function (b) { return [(b.createdAt || '').slice(0, 16).replace('T', ' '), b.entity, b.fileName, b.imported != null ? b.imported : b.rowCount, b.status]; }), 'import-batches.csv')] };
+};
+/* ================= boot ================= */
+FXE.analyze = function (sec) { return AN[sec](); };
+FXE.sections = ['followups', 'handoffs', 'maintenance', 'documents', 'reports', 'import', 'links', 'opportunities', 'tenders', 'quotes', 'accounts', 'contacts', 'buildings', 'dev', 'proposal'];
+function boot() {
+  if (!window.FH || !FH.pages || !FH.store) return setTimeout(boot, 100);
+  FXE.sections.forEach(mount);
+  FH.store.subscribe(function (e) { if (e && (e.type === 'mutation' || e.type === 'reset' || e.type === 'purge')) { Object.keys(AN).forEach(function (k) { dirty[k] = true; }); } });
+}
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else boot();
+})();
+
+</script>
 </body>
 </html>
-
